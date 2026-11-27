@@ -189,11 +189,9 @@ func runDeploy(args []string) error {
 		for _, svc := range graph.Services {
 			u := cfg.RunURL(svc.Name)
 			hosts = append(hosts, strings.TrimPrefix(u, "https://"))
-			// A custom domain is the host the browser actually shows, so
-			// it is the origin the sign-in popup authorizes against.
-			if svc.Domain != "" {
-				hosts = append(hosts, svc.Domain)
-			}
+			// Custom domains are the hosts the browser actually shows, so
+			// each is registered as an authorized sign-in origin.
+			hosts = append(hosts, svc.AllDomains()...)
 		}
 		authClient, err := client.EnsureAuthClient(ctx, hosts, providers, !t.planOnly, sayf)
 		if err != nil {
@@ -526,6 +524,8 @@ func needsOf(graph *analyzer.AppGraph, env string) gcp.Needs {
 			n.Secrets = append(n.Secrets, gcpb.SecretName(env, r.Name))
 		case "counter", "histogram":
 			n.Metrics = true
+		case "ai":
+			n.VertexAI = true
 		}
 	}
 	// Async handlers mean dead-letter topics and subscriptions even
@@ -539,11 +539,9 @@ func needsOf(graph *analyzer.AppGraph, env string) gcp.Needs {
 		}
 	}
 	// Custom domains (U1): the region must support mappings and each
-	// name must be verified — preflight names both before anything runs.
+	// name must be verified — preflight names every domain before anything runs.
 	for _, svc := range graph.Services {
-		if svc.Domain != "" {
-			n.Domains = append(n.Domains, svc.Domain)
-		}
+		n.Domains = append(n.Domains, svc.AllDomains()...)
 	}
 	// Sign edges mean the runtime mints signed URLs via signBlob.
 	for _, e := range graph.Edges {

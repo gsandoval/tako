@@ -130,6 +130,38 @@ func TestNoDomainNoMapping(t *testing.T) {
 	}
 }
 
+func TestMultiDomainServicePlansOneMappingPerDomain(t *testing.T) {
+	g := &analyzer.AppGraph{
+		Module: "shop",
+		Services: []analyzer.Service{
+			{
+				Name:    "shop",
+				Package: "shop",
+				Profile: "latency",
+				Domain:  "admin.mechadrop.shop",
+				Domains: []string{"admin.mechadrop.shop", "subzerodawnpatrol.com", "www.subzerodawnpatrol.com"},
+				Handlers: []string{"shop.Home"},
+			},
+		},
+		Handlers: []analyzer.Handler{{Kind: "page", Var: "shop.Home", Service: "shop"}},
+	}
+	cfg := Config{Project: "my-proj", ProjectNumber: "123456", Region: "us-central1", App: "shop", Env: DefaultEnv}
+	desired, err := Desired(g, cfg, map[string]string{"shop": "img@sha256:aaa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Compute("shop", "prod", desired, nil)
+	rendered := plan.Render()
+	if n := strings.Count(rendered, "domain mapping"); n != 3 {
+		t.Fatalf("want 3 domain mappings, got %d:\n%s", n, rendered)
+	}
+	for _, want := range []string{"admin.mechadrop.shop", "subzerodawnpatrol.com", "www.subzerodawnpatrol.com"} {
+		if !strings.Contains(rendered, "+ create  domain mapping "+want) {
+			t.Errorf("missing mapping for %s:\n%s", want, rendered)
+		}
+	}
+}
+
 func indexOfKind(order []Kind, k Kind) int {
 	for i, got := range order {
 		if got == k {

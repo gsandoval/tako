@@ -45,6 +45,7 @@ func BlobHandler[Req any](e tako.Endpoint[Req, tako.Blob], decode func(*http.Req
 			Context: base,
 			log:     requestLogger(r, reqID),
 			client:  clientOf(r),
+			req:     requestOf(r),
 		}
 
 		if session != nil {

@@ -48,6 +48,125 @@ func extractPage(dir string, pkg *packages.Package, name *ast.Ident, call *ast.C
 	return extractRoute("Page", dir, pkg, name, call, policyVars, roleNames, errs)
 }
 
+// extractWebhook validates one tako.Webhook declaration. Webhooks receive
+// raw request bytes and headers for provider signature verification and may not
+// declare SignIn, Allow, Private, MaxAge, or Tool.
+func extractWebhook(dir string, pkg *packages.Package, name *ast.Ident, call *ast.CallExpr, errs *ErrorList) *Handler {
+	if !checkHandlerVar("Webhook", dir, pkg, name, errs) || len(call.Args) < 2 {
+		return nil
+	}
+	bad := false
+	fail := func(e *Error) { *errs = append(*errs, e); bad = true }
+
+	route, err := constString(pkg, call.Args[0])
+	if err != nil {
+		fail(&Error{
+			Pos: relPos(dir, pkg.Fset, call.Args[0].Pos()),
+			Msg: fmt.Sprintf("tako.Webhook route must be a string constant — routes are read at analysis time, not run time; got %s",
+				describeExpr(call.Args[0])),
+			Rule: "const-route",
+		})
+		return nil
+	}
+	{
+		path := route
+		if i := strings.IndexByte(path, ' '); i >= 0 {
+			path = path[i+1:]
+		}
+		if routes.IsReserved(path) {
+			fail(&Error{
+				Pos: relPos(dir, pkg.Fset, call.Args[0].Pos()),
+				Msg: fmt.Sprintf("route %q is inside %s, which tako reserves for the endpoints it injects "+
+					"(session, sign-in, cron, signed URLs, push) — the framework answers that namespace "+
+					"before this app's routes, so %s would never run; choose a path outside it",
+					route, routes.Prefix, name.Name),
+				Rule: "reserved-prefix",
+			})
+			return nil
+		}
+	}
+
+	cfg, ok := configFields(dir, pkg, call.Args[2:], "Route", errs)
+	if !ok {
+		bad = true
+	}
+	forbidden := false
+	if boolField(dir, pkg, cfg, "SignIn", "Route", errs) {
+		forbidden = true
+	}
+	if _, set := fieldOf(cfg, "Allow"); set {
+		forbidden = true
+	}
+	if boolField(dir, pkg, cfg, "Private", "Route", errs) {
+		forbidden = true
+	}
+	if _, set := fieldOf(cfg, "MaxAge"); set {
+		forbidden = true
+	}
+	if _, set := fieldOf(cfg, "Tool"); set {
+		forbidden = true
+	}
+	if forbidden {
+		fail(&Error{
+			Pos: relPos(dir, pkg.Fset, call.Pos()),
+			Msg: fmt.Sprintf("tako.Webhook route %q cannot set SignIn, Allow, Private, MaxAge, or Tool — webhooks authenticate via provider signatures, not sessions",
+				route),
+			Rule: "webhook-route",
+		})
+	}
+
+	idempotent := boolField(dir, pkg, cfg, "Idempotent", "Route", errs)
+	rateLimitReqs := 0
+	rateLimitWinSecs := 0
+	if e, set := fieldOf(cfg, "RateLimit"); set {
+		if rl, ok := configLit(dir, pkg, e, "RateLimit", errs); ok {
+			if re, rset := fieldOf(rl, "Requests"); rset {
+				if n, nok := constInt(pkg, re); nok && n > 0 {
+					rateLimitReqs = n
+				} else {
+					fail(&Error{
+						Pos:  relPos(dir, pkg.Fset, re.Pos()),
+						Msg:  "tako.RateLimit.Requests must be a positive integer constant",
+						Rule: "config-literal",
+					})
+				}
+			}
+			if we, wset := fieldOf(rl, "Window"); wset {
+				if n, wok := constInt(pkg, we); wok && n >= int(time.Second) {
+					rateLimitWinSecs = n / int(time.Second)
+				} else {
+					fail(&Error{
+						Pos:  relPos(dir, pkg.Fset, we.Pos()),
+						Msg:  "tako.RateLimit.Window must be a duration constant of at least 1s",
+						Rule: "config-literal",
+					})
+				}
+			}
+		} else {
+			bad = true
+		}
+	}
+	if bad {
+		return nil
+	}
+
+	reqRef, resRef := qualifiedSignature(pkg, call.Args[1])
+	return &Handler{
+		Kind:                   "webhook",
+		Var:                    pkg.Name + "." + name.Name,
+		Package:                pkg.PkgPath,
+		Service:                pkg.Name,
+		Route:                  route,
+		ReqType:                "tako.WebhookReq",
+		ReqRef:                 reqRef,
+		ResRef:                 resRef,
+		Idempotent:             idempotent,
+		RateLimitRequests:      rateLimitReqs,
+		RateLimitWindowSeconds: rateLimitWinSecs,
+		Pos:                    relPos(dir, pkg.Fset, name.Pos()),
+	}
+}
+
 func checkHandlerVar(ctor, dir string, pkg *packages.Package, name *ast.Ident, errs *ErrorList) bool {
 	if name.Name == "_" {
 		*errs = append(*errs, &Error{

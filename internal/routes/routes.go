@@ -105,6 +105,16 @@ const (
 	// person looks at rather than a program posts to, which is why it
 	// sits at the namespace root and not in API.
 	SignIn = Prefix + "signin"
+	// OAuth is the subtree for Tako's built-in OAuth 2.1 + PKCE server.
+	OAuth          = Prefix + "oauth/"
+	OAuthRegister  = OAuth + "register"
+	OAuthAuthorize = OAuth + "authorize"
+	OAuthToken     = OAuth + "token"
+	OAuthRevoke    = OAuth + "revoke"
+	// WellKnownProtectedResource and WellKnownAuthServer are the standard
+	// RFC 9728 and RFC 8414 OAuth 2.1 metadata discovery paths.
+	WellKnownProtectedResource = "/.well-known/oauth-protected-resource"
+	WellKnownAuthServer        = "/.well-known/oauth-authorization-server"
 	// DevReady is how `tako dev` establishes that the port it just
 	// probed is answered by the child IT started, rather than by
 	// whatever else was already listening. The response is a per-run
@@ -128,8 +138,14 @@ const (
 	PatternPush    = "POST " + Push
 	PatternSigned  = Signed
 	PatternCron    = "POST " + Cron + "{cron}"
-	PatternMCP     = "POST " + MCP
-	PatternSignIn  = "GET " + SignIn
+	PatternMCP                        = "POST " + MCP
+	PatternSignIn                     = "GET " + SignIn
+	PatternOAuthRegister              = "POST " + OAuthRegister
+	PatternOAuthAuthorize             = OAuthAuthorize
+	PatternOAuthToken                 = "POST " + OAuthToken
+	PatternOAuthRevoke                = "POST " + OAuthRevoke
+	PatternWellKnownProtectedResource = "GET " + WellKnownProtectedResource
+	PatternWellKnownAuthServer        = "GET " + WellKnownAuthServer
 )
 
 // CronRoute is the metric label and Scheduler path for one named cron.
@@ -148,6 +164,13 @@ func IsReserved(path string) bool {
 	return path == Bare || strings.HasPrefix(path, Prefix)
 }
 
+// IsOAuthWellKnown reports whether path is an RFC 9728 / RFC 8414 OAuth
+// discovery endpoint. Unlike /_tako/, well-known routes are only intercepted by
+// tako when MountOAuth has registered a handler for them on the framework mux.
+func IsOAuthWellKnown(path string) bool {
+	return path == WellKnownProtectedResource || path == WellKnownAuthServer
+}
+
 // All is every mount, in lock order. The lock file is generated from it,
 // so a new mount that skips this slice is a new mount nobody reviewed.
 var All = []struct {
@@ -161,6 +184,12 @@ var All = []struct {
 	{"Cron", PatternCron},
 	{"MCP", PatternMCP},
 	{"SignIn", PatternSignIn},
+	{"OAuthRegister", PatternOAuthRegister},
+	{"OAuthAuthorize", PatternOAuthAuthorize},
+	{"OAuthToken", PatternOAuthToken},
+	{"OAuthRevoke", PatternOAuthRevoke},
+	{"WellKnownProtectedResource", PatternWellKnownProtectedResource},
+	{"WellKnownAuthServer", PatternWellKnownAuthServer},
 }
 
 // Lock renders the mount table for testdata/lock.golden.txt.

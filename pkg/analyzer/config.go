@@ -117,6 +117,41 @@ func stringField(dir string, pkg *packages.Package, fields map[string]ast.Expr, 
 	return s, true
 }
 
+// stringSliceField reads a []string composite literal of constant strings.
+func stringSliceField(dir string, pkg *packages.Package, fields map[string]ast.Expr, name, typeName string, errs *ErrorList) ([]string, bool) {
+	e, ok := fieldOf(fields, name)
+	if !ok {
+		return nil, false
+	}
+	lit, ok := e.(*ast.CompositeLit)
+	if !ok {
+		*errs = append(*errs, &Error{
+			Pos: relPos(dir, pkg.Fset, e.Pos()),
+			Msg: fmt.Sprintf("tako.%s.%s must be a []string composite literal of string constants — it is read at analysis time, not run time; got %s",
+				typeName, name, describeExpr(e)),
+			Rule: "config-literal",
+		})
+		return nil, false
+	}
+	out := make([]string, 0, len(lit.Elts))
+	allValid := true
+	for _, el := range lit.Elts {
+		s, err := constString(pkg, el)
+		if err != nil {
+			*errs = append(*errs, &Error{
+				Pos: relPos(dir, pkg.Fset, el.Pos()),
+				Msg: fmt.Sprintf("tako.%s.%s elements must be string constants — got %s",
+					typeName, name, describeExpr(el)),
+				Rule: "config-literal",
+			})
+			allValid = false
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, allValid
+}
+
 // nestedLit reads a struct-valued field (Footprint, Traffic, Build).
 func nestedLit(dir string, pkg *packages.Package, fields map[string]ast.Expr, name, typeName string, errs *ErrorList) (map[string]ast.Expr, bool) {
 	e, ok := fieldOf(fields, name)

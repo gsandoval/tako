@@ -57,7 +57,7 @@ fn handle_get(ctx: tako.Ctx, req: GetReq) -> Link! {
 		t.Fatalf("reading main: %v", err)
 	}
 	s := string(content)
-	if !stringsContains(s, "package main") || !stringsContains(s, "GET /links/{code}") {
+	if !stringsContains(s, "package main") || !stringsContains(s, `GET /links/\{code\}`) || !stringsContains(s, "testshortlink.handle_get(ctx, decoded)") {
 		t.Fatalf("unexpected generated content:\n%s", s)
 	}
 }

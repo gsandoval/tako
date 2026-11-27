@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -232,6 +234,28 @@ func (a *TestApp) HTMX(as ...User) Ctx {
 	return c
 }
 
+// WithHost returns a Ctx like Ctx(as...) whose Request().Host reports the
+// trimmed, lowercased, port-stripped host — for testing multi-tenant routing
+// on direct handler calls without an HTTP server.
+func (a *TestApp) WithHost(host string, as ...User) Ctx {
+	c := a.Ctx(as...).(*testCtx)
+	c.req.Host = normalizeTestHost(host)
+	return c
+}
+
+func normalizeTestHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	if parsed, _, err := net.SplitHostPort(h); err == nil {
+		h = parsed
+	} else {
+		h = strings.Trim(h, "[]")
+	}
+	return strings.ToLower(h)
+}
+
 // handlerCtx is the ctx async deliveries run under: the app's backends
 // plus a logger naming the handler.
 func (a *TestApp) handlerCtx(ctx context.Context, name string) Ctx {
@@ -444,6 +468,7 @@ type testCtx struct {
 	user                 *User
 	log                  *slog.Logger
 	htmx                 bool
+	req                  Request
 	taskIndex, taskCount int
 }
 
@@ -469,6 +494,8 @@ func (c *testCtx) IsHTMX() bool { return c.htmx }
 // a request. A test that needs a client fact drives the app's real HTTP
 // surface instead — app.Handler(), where the header is a header.
 func (c *testCtx) Client() Client { return Client{} }
+
+func (c *testCtx) Request() Request { return c.req }
 
 func (c *testCtx) Task() (int, int) {
 	if c.taskCount > 1 {

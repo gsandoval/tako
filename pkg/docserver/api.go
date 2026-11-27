@@ -304,6 +304,9 @@ var symbolPage = map[string]string{
 	"Route":             "api.md",
 	"RateLimit":         "api.md",
 	"Client":            "api.md",
+	"Request":           "api.md",
+	"Webhook":           "api.md",
+	"WebhookReq":        "api.md",
 	"Page":              "pages.md",
 	"HTML":              "pages.md",
 	"Redirect":          "pages.md",
@@ -362,6 +365,14 @@ var symbolPage = map[string]string{
 	"CounterHandle":           "observability.md",
 	"Histogram":               "observability.md",
 	"HistogramHandle":         "observability.md",
+	"AI":                      "observability.md",
+	"AIHandle":                "observability.md",
+	"AIConfig":                "observability.md",
+	"AIProfile":               "observability.md",
+	"AIFast":                  "observability.md",
+	"AIPro":                   "observability.md",
+	"AIGenerate":              "observability.md",
+	"AIModelGenerate":         "observability.md",
 
 	// Alerts: the constructors, the readings, and the vocabulary they
 	// are written in.

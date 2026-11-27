@@ -296,7 +296,7 @@ func announceFirstSignIn(ctx context.Context, u tako.User) {
 // and needs nothing else — their next sign-in reads the roles fresh.
 func StaleSessions(ctx context.Context, uid string) error {
 	store := entityStore(ctx)
-	return eachSession(ctx, uid, func(rec sessionRecord) error {
+	if err := eachSession(ctx, uid, func(rec sessionRecord) error {
 		if rec.Stale {
 			return nil
 		}
@@ -306,7 +306,10 @@ func StaleSessions(ctx context.Context, uid string) error {
 			return err
 		}
 		return store.Put(ctx, sessionKind, rec.ID, doc, sessionIndexed)
-	})
+	}); err != nil {
+		return err
+	}
+	return staleOAuthTokens(ctx, store, uid)
 }
 
 // EndSessions deletes every session of an account — what disabling or
@@ -314,9 +317,12 @@ func StaleSessions(ctx context.Context, uid string) error {
 // sign-out is: the cookie carries an id, and the record is the identity.
 func EndSessions(ctx context.Context, uid string) error {
 	store := entityStore(ctx)
-	return eachSession(ctx, uid, func(rec sessionRecord) error {
+	if err := eachSession(ctx, uid, func(rec sessionRecord) error {
 		return store.Delete(ctx, sessionKind, rec.ID)
-	})
+	}); err != nil {
+		return err
+	}
+	return revokeOAuthUser(ctx, store, uid)
 }
 
 // sessionUIDField is the ONE field a session is ever looked up by, and
@@ -405,6 +411,29 @@ func (s *sessionRecord) user() tako.User {
 // loadSession resolves the request's session record, treating expired
 // records as absent (and lazily deleting them).
 func loadSession(r *http.Request) *sessionRecord {
+	store := entityStore(r.Context())
+	if store == nil {
+		return nil
+	}
+	if bearer, hasBearer := bearerTokenFromRequest(r); hasBearer {
+		if rec := loadOAuthAccessSession(r.Context(), store, bearer); rec != nil {
+			return rec
+		}
+		if doc, err := store.Get(r.Context(), sessionKind, bearer); err == nil {
+			var rec sessionRecord
+			if json.Unmarshal(doc, &rec) == nil {
+				if time.Now().After(rec.Expires) {
+					_ = store.Delete(r.Context(), sessionKind, rec.ID)
+					return nil
+				}
+				if rec.Stale {
+					refreshRoles(r.Context(), &rec)
+				}
+				return &rec
+			}
+		}
+		return nil
+	}
 	id := ""
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		id = c.Value
@@ -417,12 +446,6 @@ func loadSession(r *http.Request) *sessionRecord {
 		id = r.Header.Get(sessionHeader)
 	}
 	if id == "" {
-		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-			id = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-		}
-	}
-	store := entityStore(r.Context())
-	if id == "" || store == nil {
 		return nil
 	}
 	doc, err := store.Get(r.Context(), sessionKind, id)
@@ -632,6 +655,7 @@ func SessionHandler(providers ...string) http.Handler {
 				http.Error(w, "cross-site cookie request refused", http.StatusForbidden)
 				return
 			}
+			revokeBearerOAuthToken(r.Context(), r)
 			if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
 				if store := entityStore(r.Context()); store != nil {
 					_ = store.Delete(r.Context(), sessionKind, c.Value)

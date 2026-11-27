@@ -104,7 +104,7 @@ func runOneShot(h http.Handler, rawSpec string) {
 	start := time.Now()
 	var res OneShotResult
 	switch spec.Kind {
-	case "api", "page", "":
+	case "api", "page", "webhook", "":
 		res = executeOneShotHTTP(h, spec)
 	default:
 		res = executeOneShotBackground(spec)

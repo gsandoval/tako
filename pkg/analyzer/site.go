@@ -223,6 +223,9 @@ func extractAuth(dir string, pkg *packages.Package, name *ast.Ident, call *ast.C
 	if boolField(dir, pkg, cfg, "InviteOnly", "AuthConfig", errs) {
 		setCfg("invite_only", "true")
 	}
+	if boolField(dir, pkg, cfg, "OAuth", "AuthConfig", errs) {
+		r.OAuth = true
+	}
 	r.Config = cfgMap
 	if bad {
 		return nil

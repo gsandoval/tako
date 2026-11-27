@@ -167,9 +167,7 @@ func runDestroy(args []string) error {
 	if len(needsOf(graph, t.env).AuthProviders) > 0 {
 		for _, svc := range graph.Services {
 			authHosts = append(authHosts, strings.TrimPrefix(cfg.RunURL(svc.Name), "https://"))
-			if svc.Domain != "" {
-				authHosts = append(authHosts, svc.Domain)
-			}
+			authHosts = append(authHosts, svc.AllDomains()...)
 			if u, err := runs.URL(ctx, cfg.Name(svc.Name)); err == nil {
 				authHosts = append(authHosts, strings.TrimPrefix(u, "https://"))
 			}

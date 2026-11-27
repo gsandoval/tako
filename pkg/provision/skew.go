@@ -153,7 +153,7 @@ func checkMessagingSkew(prev, next *analyzer.AppGraph, out *SkewReport) {
 func checkRPCSkew(prev, next *analyzer.AppGraph, out *SkewReport) {
 	prevHandlers := map[string]analyzer.Handler{}
 	for _, h := range prev.Handlers {
-		if h.Kind == "api" || h.Kind == "page" {
+		if h.Kind == "api" || h.Kind == "page" || h.Kind == "webhook" {
 			prevHandlers[h.Var] = h
 		}
 	}
@@ -170,7 +170,7 @@ func checkRPCSkew(prev, next *analyzer.AppGraph, out *SkewReport) {
 	}
 
 	for _, h := range next.Handlers {
-		if h.Kind != "api" && h.Kind != "page" {
+		if h.Kind != "api" && h.Kind != "page" && h.Kind != "webhook" {
 			continue
 		}
 		old, ok := prevHandlers[h.Var]

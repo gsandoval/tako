@@ -42,10 +42,30 @@ type ServiceHandle struct{ cfg []ServiceConfig }
 // for name the public address of the site wherever the code happens to
 // be running.
 func (s *ServiceHandle) Domain() string {
-	for _, c := range s.cfg {
-		if c.Domain != "" {
-			return c.Domain
-		}
+	ds := s.Domains()
+	if len(ds) > 0 {
+		return ds[0]
 	}
 	return ""
+}
+
+// Domains reports the deduplicated custom domains this service declared
+// (combining Domain and Domains in declaration order), or nil if none.
+func (s *ServiceHandle) Domains() []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	for _, c := range s.cfg {
+		add(c.Domain)
+		for _, d := range c.Domains {
+			add(d)
+		}
+	}
+	return out
 }

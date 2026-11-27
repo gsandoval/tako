@@ -3,7 +3,10 @@ package runtime
 import (
 	"io"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/gsandoval/tako/internal/routes"
 )
@@ -97,10 +100,80 @@ func Reserved(framework, app http.Handler) http.Handler {
 		if answerDevReady(w, r) || answerDevUsers(w, r) {
 			return
 		}
+		if answerFirebaseAuthProxy(w, r) {
+			return
+		}
 		if routes.IsReserved(r.URL.Path) {
 			framework.ServeHTTP(w, r)
 			return
 		}
+		if routes.IsOAuthWellKnown(r.URL.Path) {
+			if mux, ok := framework.(*http.ServeMux); ok {
+				if h, pat := mux.Handler(r); pat != "" {
+					h.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
 		app.ServeHTTP(w, r)
 	})
+}
+
+// firebaseAuthProxyTransport is nil in production (using http.DefaultTransport)
+// and overridable in tests so unit tests do not require loopback sockets.
+var firebaseAuthProxyTransport http.RoundTripper
+
+// answerFirebaseAuthProxy reverse-proxies /__/auth/* and /__/firebase/* to the
+// project's Firebase Hosting auth domain (TAKO_AUTH_DOMAIN, e.g.
+// <project>.firebaseapp.com) on the app's own origin. Serving /__/auth/iframe
+// and /__/auth/handler same-origin prevents third-party sessionStorage
+// partitioning in Safari, iOS, Chrome, Brave, and Firefox when signing in on a
+// custom domain or Cloud Run service URL.
+func answerFirebaseAuthProxy(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.HasPrefix(r.URL.Path, "/__/auth/") && !strings.HasPrefix(r.URL.Path, "/__/firebase/") {
+		return false
+	}
+	if isLocalBackend() {
+		return false
+	}
+	if r.URL.Path == "/__/firebase/init.json" {
+		apiKey := strings.TrimSpace(os.Getenv("TAKO_AUTH_APIKEY"))
+		project := strings.TrimSpace(os.Getenv("TAKO_PROJECT"))
+		host := r.Host
+		if host == "" {
+			host = strings.TrimSpace(os.Getenv("TAKO_AUTH_DOMAIN"))
+		}
+		if apiKey != "" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			_, _ = io.WriteString(w, `{"apiKey":"`+apiKey+`","authDomain":"`+host+`","projectId":"`+project+`"}`)
+			return true
+		}
+	}
+	authDomain := strings.TrimSpace(os.Getenv("TAKO_AUTH_DOMAIN"))
+	if authDomain == "" {
+		return false
+	}
+	targetURL := "https://" + authDomain
+	if strings.HasPrefix(authDomain, "http://") || strings.HasPrefix(authDomain, "https://") {
+		targetURL = authDomain
+	}
+	target, err := url.Parse(targetURL)
+	if err != nil || target.Host == "" {
+		return false
+	}
+	proxy := &httputil.ReverseProxy{
+		Transport: firebaseAuthProxyTransport,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			// Allow same-origin /__/auth/iframe embedding on /_tako/signin.
+			resp.Header.Del("X-Frame-Options")
+			return nil
+		},
+	}
+	proxy.ServeHTTP(w, r)
+	return true
 }

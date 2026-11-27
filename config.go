@@ -127,8 +127,12 @@ type Compute struct {
 // be written first.
 type ServiceConfig struct {
 	// Domain answers on a custom domain (with managed TLS) instead of
-	// only the generated run.app URL. One service, one domain.
+	// only the generated run.app URL.
 	Domain string
+	// Domains lists multiple custom domains for a single multi-tenant
+	// service (deduplicated union with Domain). Each emits a Cloud Run
+	// DomainMapping targeting this service.
+	Domains []string
 
 	Profile   Profile
 	Footprint Footprint
@@ -252,6 +256,10 @@ type AuthConfig struct {
 	// uninvited sign-ins unless an admin opens public registration via
 	// auth.SetInviteOnly(ctx, false).
 	InviteOnly bool
+	// OAuth enables Tako's built-in OAuth 2.1 + PKCE Authorization Server
+	// backed by Identity Platform accounts and tako.Role/Policy authorization.
+	// Auto-implied when tako.Auth coexists with any Route{Tool: ...} endpoint.
+	OAuth bool
 }
 
 // Delivery shapes how a queue's or topic's messages reach their
@@ -401,4 +409,26 @@ type DiskConfig struct {
 	// "512Mi" or "2Gi"). Ignored unless Ephemeral is true.
 	SizeLimit string
 }
+
+// AIProfile names an intent tier for Vertex AI model selection.
+type AIProfile string
+
+const (
+	// AIFast selects Vertex AI's fast multimodal model (gemini-2.5-flash).
+	AIFast AIProfile = "fast"
+	// AIPro selects Vertex AI's higher-reasoning multimodal model (gemini-2.5-pro).
+	AIPro AIProfile = "pro"
+)
+
+// AIConfig configures a Vertex AI handle declared with tako.AI.
+type AIConfig struct {
+	// Profile selects the model tier (AIFast or AIPro). Defaults to AIFast.
+	Profile AIProfile
+	// Model overrides the Vertex AI publisher model identifier (for example,
+	// "gemini-2.5-flash" or "gemini-2.5-pro").
+	Model string
+	// System sets the default system instruction sent with requests on this handle.
+	System string
+}
+
 

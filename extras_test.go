@@ -134,3 +134,16 @@ func TestHTMXCtx(t *testing.T) {
 		t.Fatal("HTMX with a user must keep the flag")
 	}
 }
+
+func TestRequestHostCtx(t *testing.T) {
+	app := NewTestApp(t)
+	if got := app.Ctx().Request().Host; got != "" {
+		t.Fatalf("plain Ctx Request().Host = %q, want empty", got)
+	}
+	if got := app.WithHost(" Shop.Localhost:8080 ").Request().Host; got != "shop.localhost" {
+		t.Fatalf("WithHost Request().Host = %q, want shop.localhost", got)
+	}
+	if got := app.WithHost("[::1]:8080", app.SignIn("alice")).Request().Host; got != "::1" {
+		t.Fatalf("WithHost IPv6 Request().Host = %q, want ::1", got)
+	}
+}

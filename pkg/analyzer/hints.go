@@ -119,6 +119,13 @@ var ruleGuides = map[string]RuleGuide{
 		Example: "var CreateOrder = tako.API(\"POST /orders\", createOrder, tako.Route{Tool: \"Create a customer order\"})",
 		Doc:     "tako docs api",
 	},
+	"webhook-route": {
+		Rule:    "webhook-route",
+		Summary: "`tako.Webhook` routes cannot enable SignIn, Allow, Private, MaxAge, or Tool.",
+		Hint:    "Verify provider signatures (e.g. Stripe-Signature HMAC) inside the handler instead of session auth; only RateLimit and Idempotent belong on a Webhook route.",
+		Example: "var StripeWebhook = tako.Webhook(\"POST /webhooks/stripe\", handleStripe)",
+		Doc:     "tako docs api",
+	},
 	"worker-binding": {
 		Rule:    "worker-binding",
 		Summary: "`tako.Worker` must bind a package-level `tako.Queue` variable.",

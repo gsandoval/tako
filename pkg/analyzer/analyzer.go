@@ -301,6 +301,24 @@ func AnalyzeTyped(cfg Config) (*TypedGraph, error) {
 					graph.Resources = append(graph.Resources, *r)
 					resourceVars[pkg.TypesInfo.Defs[d.name]] = resRef{r.Name, "lock"}
 				}
+			case "AI":
+				if r := extractAI(cfg.Dir, pkg, d.name, d.call, &errs); r != nil {
+					graph.Resources = append(graph.Resources, *r)
+					resourceVars[pkg.TypesInfo.Defs[d.name]] = resRef{r.Name, "ai"}
+				}
+			}
+		}
+		// AIGenerate[T](ai, ...) binds a typed structured generator to a
+		// declared AI resource handle; alias its var to the underlying AI
+		// resource so .Generate calls derive the same "use" edge.
+		for _, d := range decls {
+			if d.ctor != "AIGenerate" || len(d.call.Args) < 1 {
+				continue
+			}
+			if id, ok := d.call.Args[0].(*ast.Ident); ok {
+				if r, exists := resourceVars[pkg.TypesInfo.Uses[id]]; exists && r.kind == "ai" {
+					resourceVars[pkg.TypesInfo.Defs[d.name]] = r
+				}
 			}
 		}
 		// Channels come after every resource, because an AlertTopic names
@@ -331,6 +349,12 @@ func AnalyzeTyped(cfg Config) (*TypedGraph, error) {
 				}
 			case "Page":
 				if h := extractPage(cfg.Dir, pkg, d.name, d.call, policyVars, policyRoles, &errs); h != nil {
+					graph.Handlers = append(graph.Handlers, *h)
+					recordHandlerFunc(pkg, h.Var, d, 1)
+					endpointVars[pkg.TypesInfo.Defs[d.name]] = h.Var
+				}
+			case "Webhook":
+				if h := extractWebhook(cfg.Dir, pkg, d.name, d.call, &errs); h != nil {
 					graph.Handlers = append(graph.Handlers, *h)
 					recordHandlerFunc(pkg, h.Var, d, 1)
 					endpointVars[pkg.TypesInfo.Defs[d.name]] = h.Var
@@ -548,7 +572,7 @@ func checkMixedIngress(handlers []Handler, errs *ErrorList) {
 	private := map[string]*Handler{}
 	public := map[string]bool{}
 	for i, h := range handlers {
-		if h.Kind != "api" && h.Kind != "page" {
+		if h.Kind != "api" && h.Kind != "page" && h.Kind != "webhook" {
 			continue
 		}
 		if h.Private {

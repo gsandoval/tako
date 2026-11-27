@@ -481,21 +481,20 @@ func desiredComputeAndScheduler(g *analyzer.AppGraph, cfg Config, images map[str
 func desiredDomains(g *analyzer.AppGraph, cfg Config) []Object {
 	var objs []Object
 	for _, svc := range g.Services {
-		if svc.Domain == "" {
-			continue
+		for _, d := range svc.AllDomains() {
+			objs = append(objs, Object{
+				Kind: KindDomainMapping,
+				Name: d,
+				Spec: map[string]any{
+					"routeName": cfg.Name(svc.Name),
+					// AUTOMATIC is the only mode tako offers: a managed
+					// certificate issued and renewed by Google. Bringing your
+					// own certificate is a key-management story tako does not
+					// have (spec §4.6a — tako never holds user secrets).
+					"certificateMode": "AUTOMATIC",
+				},
+			})
 		}
-		objs = append(objs, Object{
-			Kind: KindDomainMapping,
-			Name: svc.Domain,
-			Spec: map[string]any{
-				"routeName": cfg.Name(svc.Name),
-				// AUTOMATIC is the only mode tako offers: a managed
-				// certificate issued and renewed by Google. Bringing your
-				// own certificate is a key-management story tako does not
-				// have (spec §4.6a — tako never holds user secrets).
-				"certificateMode": "AUTOMATIC",
-			},
-		})
 	}
 	return objs
 }

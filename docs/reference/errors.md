@@ -181,6 +181,7 @@ that the value is written as a literal, and that it is in range.
 | `max-age` | `Route.MaxAge` is not a constant between 1s and a year | [pages.md](pages.md) |
 | `cache-signin` | `Route.MaxAge` on a route that requires sign-in | [pages.md](pages.md) |
 | `tool-api` | `Route.Tool` is set on a `tako.Page` or uses a `tako.Blob` request | [api.md](api.md) |
+| `webhook-route` | a `tako.Webhook` sets `SignIn`, `Allow`, `Private`, `MaxAge`, or `Tool` | [api.md](api.md) |
 | `one-status` | a package declares two status pages | [site.md](site.md) |
 | `unexported-status` | a status page var is not exported | [site.md](site.md) |
 | `site-dir` | a site's directory doesn't exist and nothing builds it | [site.md](site.md) |
@@ -377,6 +378,7 @@ is a 500 in production, and nothing local would ever show it.
 |---|---|---|
 | `domain` | the domain isn't a bare hostname | [domains.md](domains.md) |
 | `domain-unreachable` | the package holding the domain serves no public traffic | [domains.md](domains.md) |
+| `domain-conflict` | the same domain is declared by two packages | [domains.md](domains.md) |
 
 ```
 tako.ServiceConfig.Domain needs a bare domain name — no scheme, port, path, or trailing dot; got "https://blog.example.com/"

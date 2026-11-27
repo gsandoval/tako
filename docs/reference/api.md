@@ -33,11 +33,47 @@ and `MaxAge` (how long shared caches may keep the response — see
 It has no effect on a JSON route, where the client decides how it
 caches what it parsed.
 
+### Inbound webhooks
+
+Use `tako.Webhook(route, fn)` when an external provider (Stripe, Printful,
+Printify) signs raw request bytes:
+
+**Go**
+```go
+var StripeWebhook = tako.Webhook("POST /webhooks/stripe", handleStripe)
+
+func handleStripe(ctx tako.Ctx, req tako.WebhookReq) error {
+	sig := req.Headers.Get("Stripe-Signature")
+	_ = sig
+	_ = req.Body // exact raw bytes, up to 2 MiB (-> 413)
+	return nil
+}
+```
+
+**cfire**
+```cfire
+StripeWebhook := tako.webhook("POST /webhooks/stripe", handle_stripe)
+
+fn handle_stripe(ctx: tako.Ctx, req: tako.WebhookReq) -> void! {
+	sig := req.header_string("Stripe-Signature")
+	_ = sig
+	_ = req.body()
+}
+```
+
+Webhooks skip browser cookie/CSRF origin checks, never carry a session
+(setting `SignIn`, `Allow`, `Private`, `MaxAge`, or `Tool` is refused with
+`tako/webhook-route`), return `200 OK` on `nil` or explicit status on
+`tako.Errorf(...)` / opaque `500` on unexpected errors, satisfy
+`tako.Target` for per-route alerts, and are omitted from generated
+TypeScript clients.
+
 ### Who sent the request
 
 **Go**
 ```go
 c := ctx.Client()   // c.IP, c.UserAgent
+h := ctx.Request()  // h.Host (lowercase, port stripped; empty off HTTP)
 ```
 
 **cfire**

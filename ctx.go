@@ -33,6 +33,12 @@ type Ctx interface {
 	// inventing the publisher's would be worse than saying nothing.
 	Client() Client
 
+	// Request is target-side metadata about the incoming HTTP request —
+	// what address the caller reached, complementing Client (who called).
+	// It is the zero Request in a worker, a subscribe, a cron, a job,
+	// or a singleton.
+	Request() Request
+
 	// Task reports this execution's shard: (index, count). Everywhere
 	// except inside a parallel job task it is (0, 1); inside one, index
 	// is this task's 0-based number and count the RunnerConfig.Parallel fan-out —
@@ -59,6 +65,17 @@ type Client struct {
 	// X-Tako-Device-ID header (empty when absent), used for pre-auth
 	// device profiles and anonymous experiment bucketing.
 	DeviceID string
+}
+
+// Request is target-side metadata about the incoming HTTP request —
+// what address the caller reached, complementing Client (who called).
+// It is the zero Request in non-HTTP handlers (Worker, Subscribe, Cron,
+// Job, Singleton).
+type Request struct {
+	// Host is the normalized incoming HTTP Host header: trimmed,
+	// lowercased, and port-stripped (e.g. "subzerodawnpatrol.com" or
+	// "dawnpatrol.localhost").
+	Host string
 }
 
 // User is an authenticated identity as established by the app's Auth

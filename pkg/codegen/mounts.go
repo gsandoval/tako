@@ -35,7 +35,27 @@ func writeMounts(b *strings.Builder, g *analyzer.AppGraph, svc analyzer.Service,
 		// (Generate routes those services elsewhere) but the harness
 		// generator does — it tried to mount a singleton as a JSON
 		// endpoint, and the generated file did not compile.
-		if h.Service != svc.Name || (h.Kind != "api" && h.Kind != "page") {
+		if h.Service != svc.Name || (h.Kind != "api" && h.Kind != "page" && h.Kind != "webhook") {
+			continue
+		}
+		if h.Kind == "webhook" {
+			opts := ""
+			if params := webhookPathParams(h.Route); len(params) > 0 {
+				var q []string
+				for _, p := range params {
+					q = append(q, fmt.Sprintf("%q", p))
+				}
+				opts += fmt.Sprintf(", runtime.WithPathParams(%s)", strings.Join(q, ", "))
+			}
+			if h.Idempotent {
+				opts += ", runtime.Idempotent()"
+			}
+			if h.RateLimitRequests > 0 && h.RateLimitWindowSeconds > 0 {
+				opts += fmt.Sprintf(", runtime.WithRateLimit(%d, %d)", h.RateLimitRequests, h.RateLimitWindowSeconds)
+			}
+			fmt.Fprintf(b, "\t// %s\n", analyzer.HandlerLine(h))
+			fmt.Fprintf(b, "\tmux.Handle(%q, runtime.WebhookHandler(%s%s))\n\n",
+				muxPattern(h.Route), qual(alias, analyzer.ShortVar(h)), opts)
 			continue
 		}
 		decode := "nil"
@@ -119,6 +139,9 @@ func writeMCPMount(b *strings.Builder, g *analyzer.AppGraph, svc analyzer.Servic
 		}
 		if h.HasBody {
 			fmt.Fprintf(b, "\t\t\tHasBody:     true,\n")
+		}
+		if h.RequiresAuth {
+			fmt.Fprintf(b, "\t\t\tRequiresAuth: true,\n")
 		}
 		fmt.Fprintf(b, "\t\t},\n")
 	}
@@ -227,4 +250,22 @@ func infallibleBinding(b analyzer.Binding) bool {
 
 func decodeName(h analyzer.Handler) string {
 	return "decode" + analyzer.ShortVar(h)
+}
+
+func webhookPathParams(route string) []string {
+	path := route
+	if i := strings.IndexByte(route, ' '); i >= 0 {
+		path = strings.TrimSpace(route[i+1:])
+	}
+	var params []string
+	for _, seg := range strings.Split(path, "/") {
+		if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") {
+			name := strings.TrimSuffix(strings.TrimPrefix(seg, "{"), "}")
+			name = strings.TrimSuffix(name, "...")
+			if name != "" && name != "$" {
+				params = append(params, name)
+			}
+		}
+	}
+	return params
 }

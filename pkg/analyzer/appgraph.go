@@ -67,6 +67,27 @@ type Service struct {
 	// inherited from its handlers or its site the way Profile is. Empty
 	// means the generated run.app URL is the only address.
 	Domain string `json:"domain,omitempty"`
+	// Domains lists all custom domains the service answers on (union of
+	// ServiceConfig.Domain and ServiceConfig.Domains). Kept alongside
+	// Domain so existing graphs and single-domain tooling stay compatible.
+	Domains []string `json:"domains,omitempty"`
+}
+
+// AllDomains returns the deduplicated slice of custom domains declared on s
+// (covering both Domains and single-domain Domain), or nil if none.
+func (s Service) AllDomains() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, d := range s.Domains {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	if s.Domain != "" && !seen[s.Domain] {
+		out = append([]string{s.Domain}, out...)
+	}
+	return out
 }
 
 // Footprint mirrors tako.Footprint into the graph: the fields a handler
@@ -189,9 +210,10 @@ type Resource struct {
 	// NotFound is the page a 404 renders — a template name under
 	// templates/, or a static file in the site directory.
 	NotFound string `json:"not_found,omitempty"`
-	// Domain is a WithDomain claim (Kind "service"); applyDomains
-	// projects it onto the declaring package's app service.
-	Domain string `json:"domain,omitempty"`
+	// Domain and Domains are ServiceConfig domain claims (Kind "service");
+	// applyDomains projects them onto the declaring package's app service.
+	Domain  string   `json:"domain,omitempty"`
+	Domains []string `json:"domains,omitempty"`
 	// Profile and Footprint are a service declaration's scaling claims
 	// (Kind "service"), projected like the handler-level ones.
 	Profile   string     `json:"profile,omitempty"`
@@ -200,6 +222,7 @@ type Resource struct {
 	// Providers are the sign-in providers of an auth declaration
 	// ("google", "email").
 	Providers []string       `json:"providers,omitempty"`
+	OAuth     bool           `json:"oauth,omitempty"`
 	Redirects []SiteRedirect `json:"redirects,omitempty"`
 	// Config holds key/value configuration for resources such as Disk
 	// ("readonly", "ephemeral", "size_limit") and Docs ("public", "level").
@@ -225,6 +248,9 @@ type Handler struct {
 	Kind string `json:"kind"`
 	// Var is the declaring var, package-qualified.
 	Var string `json:"var"`
+	// FuncName is the underlying handler function name (used by cfire codegen
+	// when distinct from Var so generated wrappers call the typed pub fn directly).
+	FuncName string `json:"func_name,omitempty"`
 	// Package is the import path of the declaring package.
 	Package string `json:"package"`
 	// Service is the name of the Service the handler runs in.

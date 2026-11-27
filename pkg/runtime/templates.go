@@ -309,6 +309,21 @@ func useTemplates(candidate any) error {
 	return nil
 }
 
+// PrepareSiteSet parses a candidate site template tree (via fsys) and returns
+// an immutable prepared set without publishing it globally. Used by the cfire
+// bridge for multi-tenant template isolation.
+func PrepareSiteSet(fsys fs.FS) (any, error) {
+	return prepareTemplates(fsys)
+}
+
+// RenderSiteSet renders a template from an immutable set returned by PrepareSiteSet.
+func RenderSiteSet(ctx context.Context, candidate any, name string, withLayout bool, data any) ([]byte, error) {
+	if withLayout {
+		return renderTemplateSet(ctx, candidate, name, data)
+	}
+	return renderTemplateSetFragment(ctx, candidate, name, data)
+}
+
 // renderTemplateSet and renderTemplateSetFragment render against a
 // candidate WITHOUT publishing it — how an app proves a set renders
 // before an editor's mistake reaches a reader.

@@ -7,7 +7,8 @@ can all declare it.
 
 ## Declare
 
-`ServiceConfig{Domain: fqdn}` goes on [`tako.Service`](service.md), the
+`ServiceConfig{Domain: fqdn}` — or `ServiceConfig{Domains: []string{...}}` when one
+service answers for multiple hostnames — goes on [`tako.Service`](service.md), the
 package's app-service declaration. Both of these are complete:
 
 **Go**
@@ -71,11 +72,15 @@ sitemap entries, share links. Without this the domain gets written
 twice, once where tako reads it and once where your code builds a URL,
 and the two drift silently.
 
-`Domain()` returns `""` when no domain was declared. It does **not**
+`Domain()` returns `""` when no domain was declared (`Domains()` returns all
+declared domains in order). It does **not**
 fall back to the run.app URL, and it does not become `localhost` under
 `tako dev`: the value is the declared one in every environment, because
 the things absolute URLs are for name the public address of the site
 regardless of where the code is running.
+
+Read the current request's normalized hostname inside a handler via
+`ctx.Request().Host`.
 
 ## Which service, exactly
 

@@ -42,15 +42,26 @@ extern "C" {
     typedef tako_buf_t (*tako_tx_cb)(uint64_t tx_id, void* user_data);
 
     void       tako_c_free(tako_buf_t buf);
+    void       tako_c_warmup(void);
     void       tako_c_boot(void);
     void       tako_c_set_queue_rate(const char* queue_name, int32_t rate_limit);
     void       tako_c_register_roles(const char* roles_csv);
     void       tako_c_mount_json(const char* pattern, tako_http_cb cb, void* user_data, int32_t require_auth, const char* policy_name, int32_t cache_sec);
+    void       tako_c_mount_json_opts(const char* pattern, tako_http_cb cb, void* user_data, const char* opts_json);
+    void       tako_c_mount_webhook(const char* pattern, tako_http_cb cb, void* user_data, const char* opts_json);
+    void       tako_c_mount_page(const char* pattern, tako_http_cb cb, void* user_data, const char* opts_json);
+    void       tako_c_mount_blob(const char* pattern, tako_http_cb cb, void* user_data, const char* opts_json);
+    void       tako_c_mount_site(const char* dir, const char* opts_json);
+    void       tako_c_mount_oauth(const char* providers_csv);
     void       tako_c_register_worker(const char* var_name, const char* queue_name, tako_async_cb cb, void* user_data);
     void       tako_c_register_cron(const char* var_name, const char* schedule, int32_t singleflight, tako_cron_cb cb, void* user_data);
     int32_t    tako_c_serve(int32_t has_auth, const char* auth_providers_csv, int32_t has_bucket, int32_t has_cron, const char* site_dir, const char* site_opts_json);
 
     tako_buf_t tako_c_req_param(uint64_t ctx_id, const char* kind, const char* name);
+    tako_buf_t tako_c_ctx_host(uint64_t ctx_id);
+    tako_buf_t tako_c_req_header(uint64_t ctx_id, const char* name);
+    tako_buf_t tako_c_site_prepare_set(const char* set_key, const char* base_dir, const char* overlay_json);
+    tako_buf_t tako_c_site_render_set(uint64_t ctx_id, const char* set_key, const char* tmpl_name, int32_t with_layout, const char* view_model_json);
     tako_buf_t tako_c_ctx_user_json(uint64_t ctx_id);
     int64_t    tako_c_ctx_now_unix(uint64_t ctx_id);
     void       tako_c_ctx_log(uint64_t ctx_id, const char* level, const char* msg, const char* kvs_json);
@@ -85,6 +96,11 @@ extern "C" {
     void       tako_c_testapp_close(uint64_t app_id);
     tako_buf_t tako_c_testapp_request(uint64_t app_id, const char* method, const char* path, const char* body, int32_t body_len, const char* user_json);
     tako_buf_t tako_c_testapp_drain(uint64_t app_id);
+    void       tako_c_testapp_set_host(uint64_t app_id, const char* host);
+    void       tako_c_testapp_advance_clock(uint64_t app_id, int64_t ms);
+    tako_buf_t tako_c_testapp_advance_cron(uint64_t app_id, const char* name);
+    void       tako_c_testapp_fail_next(uint64_t app_id, const char* backend, int32_t n);
+    void       tako_c_testapp_clear_faults(uint64_t app_id);
 }
 #endif
 
@@ -177,11 +193,6 @@ struct User {
     std::string name;
     std::string provider;
     std::vector<std::string> roles;
-};
-
-struct Blob {
-    std::vector<std::byte> data;
-    std::string content_type{"application/octet-stream"};
 };
 
 struct HTML {
@@ -277,6 +288,67 @@ struct HttpRes {
     std::string content_type{"application/json"};
 };
 
+struct Blob {
+    std::string data;
+    std::string content_type{"application/octet-stream"};
+    std::string filename;
+};
+
+struct WebhookReq {
+    std::string body;
+    std::string raw_query;
+    uint64_t ctx_id{0};
+    std::unordered_map<std::string, std::string> headers{};
+
+    std::string header_string(std::string_view name) const {
+#ifdef CFIRE_HAS_LIBTAKO
+        if (ctx_id != 0) {
+            tako_buf_t res = tako_c_req_header(ctx_id, std::string(name).c_str());
+            std::string s;
+            if (res.data && res.len > 0) s.assign(res.data, res.len);
+            tako_c_free(res);
+            if (!s.empty()) return s;
+        }
+#endif
+        for (const auto& [k, v] : headers) {
+            if (k.size() == name.size()) {
+                bool eq = true;
+                for (std::size_t i = 0; i < k.size(); ++i) {
+                    if (std::tolower(static_cast<unsigned char>(k[i])) != std::tolower(static_cast<unsigned char>(name[i]))) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) return v;
+            }
+        }
+        return "";
+    }
+
+    std::string path_string(std::string_view name) const {
+#ifdef CFIRE_HAS_LIBTAKO
+        if (ctx_id != 0) {
+            tako_buf_t res = tako_c_req_param(ctx_id, "path", std::string(name).c_str());
+            std::string s;
+            if (res.data && res.len > 0) s.assign(res.data, res.len);
+            tako_c_free(res);
+            return s;
+        }
+#endif
+        (void)name;
+        return "";
+    }
+
+    std::string query_string(std::string_view name) const {
+        return detail::parse_query_param(raw_query, name);
+    }
+};
+
+inline HttpRes blob_res(const Blob& b) {
+    std::string ct = b.content_type.empty() ? "application/octet-stream" : b.content_type;
+    return HttpRes{.status = 200, .body = "__tako_blob:" + ct + "\n" + b.data, .content_type = ct};
+}
+
 inline HttpRes json_res(int32_t status, std::string body) {
     return HttpRes{.status = status, .body = std::move(body), .content_type = "application/json"};
 }
@@ -306,6 +378,28 @@ struct Ctx {
     uint64_t id{0};
     std::optional<User> current_user{};
     std::unordered_map<std::string, std::string> headers{};
+    std::string request_host{};
+
+    std::string host() const {
+        if (!request_host.empty()) return request_host;
+#ifdef CFIRE_HAS_LIBTAKO
+        if (id != 0) {
+            tako_buf_t res = tako_c_ctx_host(id);
+            std::string s;
+            if (res.data && res.len > 0) s.assign(res.data, res.len);
+            tako_c_free(res);
+            return s;
+        }
+#endif
+        std::string h = header("Host");
+        if (auto colon = h.rfind(':'); colon != std::string::npos) {
+            h = h.substr(0, colon);
+        }
+        for (char& c : h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return h;
+    }
+
+    std::string req_header(std::string_view name) const { return header(name); }
 
     std::string header(std::string_view name) const {
 #ifdef CFIRE_HAS_LIBTAKO
@@ -384,11 +478,22 @@ inline cfire::Error conflict(std::string_view msg) { return cfire::Error(std::st
 struct ServiceOpts {
     std::string profile;
     std::string domain;
+    std::vector<std::string> domains{};
 };
 
 struct RouteOpts {
     bool sign_in{false};
     std::string allow;
+    bool private_route{false};
+    int32_t max_age{0};
+    bool idempotent{false};
+    std::string tool;
+};
+
+struct AuthOpts {
+    bool google{false};
+    bool password{false};
+    bool oauth{false};
 };
 
 struct CronOpts {
@@ -435,6 +540,14 @@ inline void register_entity(std::string_view name, std::string_view id_field, st
 #endif
 }
 
+inline void register_roles(std::string_view roles_csv) {
+#ifdef CFIRE_HAS_LIBTAKO
+    tako_c_register_roles(std::string(roles_csv).c_str());
+#else
+    (void)roles_csv;
+#endif
+}
+
 template <typename Fn>
 inline void mount_json(std::string_view pattern, Fn&& fn, MountOpts opts = {}) {
 #ifdef CFIRE_HAS_LIBTAKO
@@ -469,6 +582,129 @@ inline void mount_json(std::string_view pattern, Fn&& fn, MountOpts opts = {}) {
     tako_c_mount_json(std::string(pattern).c_str(), cb, heap_fn, opts.require_auth ? 1 : 0, opts.policy.empty() ? nullptr : opts.policy.c_str(), opts.cache_sec);
 #else
     (void)pattern; (void)fn; (void)opts;
+#endif
+}
+
+#ifdef CFIRE_HAS_LIBTAKO
+template <typename Fn>
+inline auto make_http_trampoline(Fn&& fn) {
+    auto* heap_fn = new std::function<std::expected<HttpRes, cfire::Error>(HttpReq)>(std::forward<Fn>(fn));
+    auto cb = +[](tako_http_req_t req, void* user_data) -> tako_buf_t {
+        auto* fp = static_cast<std::function<std::expected<HttpRes, cfire::Error>(HttpReq)>*>(user_data);
+        HttpReq hreq{
+            .method = req.method ? req.method : "",
+            .path = req.path ? req.path : "",
+            .raw_query = req.raw_query ? req.raw_query : "",
+            .body = (req.body && req.body_len > 0) ? std::string(req.body, req.body_len) : "",
+            .ctx_id = req.ctx_id,
+        };
+        auto res = (*fp)(hreq);
+        if (!res.has_value()) {
+            auto msg = res.error().message();
+            int32_t err_status = 500;
+            if (msg.starts_with("__tako_status:") && msg.size() >= 18 && msg[17] == ':') {
+                err_status = static_cast<int32_t>(std::strtol(msg.substr(14, 3).c_str(), nullptr, 10));
+                if (err_status < 400 || err_status > 599) err_status = 500;
+                msg = msg.substr(18);
+            }
+            char* cErr = (char*)std::malloc(msg.size() + 1);
+            std::memcpy(cErr, msg.data(), msg.size());
+            cErr[msg.size()] = '\0';
+            return tako_buf_t{.data = nullptr, .len = 0, .status = err_status, .err = cErr};
+        }
+        char* cData = (char*)std::malloc(res->body.size());
+        if (res->body.size() > 0) std::memcpy(cData, res->body.data(), res->body.size());
+        return tako_buf_t{.data = cData, .len = (int32_t)res->body.size(), .status = res->status, .err = nullptr};
+    };
+    return std::pair{cb, heap_fn};
+}
+#endif
+
+template <typename Fn>
+inline void mount_json_opts(std::string_view pattern, Fn&& fn, std::string_view opts_json) {
+#ifdef CFIRE_HAS_LIBTAKO
+    auto [cb, heap_fn] = make_http_trampoline(std::forward<Fn>(fn));
+    tako_c_mount_json_opts(std::string(pattern).c_str(), cb, heap_fn, std::string(opts_json).c_str());
+#else
+    (void)pattern; (void)fn; (void)opts_json;
+#endif
+}
+
+template <typename Fn>
+inline void mount_webhook(std::string_view pattern, Fn&& fn, std::string_view opts_json) {
+#ifdef CFIRE_HAS_LIBTAKO
+    auto [cb, heap_fn] = make_http_trampoline(std::forward<Fn>(fn));
+    tako_c_mount_webhook(std::string(pattern).c_str(), cb, heap_fn, std::string(opts_json).c_str());
+#else
+    (void)pattern; (void)fn; (void)opts_json;
+#endif
+}
+
+template <typename Fn>
+inline void mount_page(std::string_view pattern, Fn&& fn, std::string_view opts_json) {
+#ifdef CFIRE_HAS_LIBTAKO
+    auto [cb, heap_fn] = make_http_trampoline(std::forward<Fn>(fn));
+    tako_c_mount_page(std::string(pattern).c_str(), cb, heap_fn, std::string(opts_json).c_str());
+#else
+    (void)pattern; (void)fn; (void)opts_json;
+#endif
+}
+
+template <typename Fn>
+inline void mount_blob(std::string_view pattern, Fn&& fn, std::string_view opts_json) {
+#ifdef CFIRE_HAS_LIBTAKO
+    auto [cb, heap_fn] = make_http_trampoline(std::forward<Fn>(fn));
+    tako_c_mount_blob(std::string(pattern).c_str(), cb, heap_fn, std::string(opts_json).c_str());
+#else
+    (void)pattern; (void)fn; (void)opts_json;
+#endif
+}
+
+inline void mount_site(std::string_view dir, std::string_view opts_json = "{}") {
+#ifdef CFIRE_HAS_LIBTAKO
+    tako_c_mount_site(std::string(dir).c_str(), std::string(opts_json).c_str());
+#else
+    (void)dir; (void)opts_json;
+#endif
+}
+
+inline void mount_oauth(std::string_view providers_csv) {
+#ifdef CFIRE_HAS_LIBTAKO
+    tako_c_mount_oauth(std::string(providers_csv).c_str());
+#else
+    (void)providers_csv;
+#endif
+}
+
+inline std::expected<void, cfire::Error> prepare_site_set(std::string_view set_key, std::string_view base_dir, std::string_view overlay_json) {
+#ifdef CFIRE_HAS_LIBTAKO
+    tako_buf_t res = tako_c_site_prepare_set(std::string(set_key).c_str(), std::string(base_dir).c_str(), std::string(overlay_json).c_str());
+    std::string body(res.data ? res.data : "", res.len > 0 ? res.len : 0);
+    tako_c_free(res);
+    if (body.find("\"ok\":false") != std::string::npos) {
+        return cfire::make_error(body);
+    }
+    return {};
+#else
+    (void)set_key; (void)base_dir; (void)overlay_json;
+    return {};
+#endif
+}
+
+inline std::expected<std::string, cfire::Error> render_site_set(Ctx ctx, std::string_view set_key, std::string_view tmpl_name, bool with_layout, std::string_view view_model_json) {
+#ifdef CFIRE_HAS_LIBTAKO
+    tako_buf_t res = tako_c_site_render_set(ctx.id, std::string(set_key).c_str(), std::string(tmpl_name).c_str(), with_layout ? 1 : 0, std::string(view_model_json).c_str());
+    if (res.status != 0) {
+        std::string err = res.err ? res.err : "render failed";
+        tako_c_free(res);
+        return cfire::make_error(err);
+    }
+    std::string s(res.data ? res.data : "", res.len > 0 ? res.len : 0);
+    tako_c_free(res);
+    return s;
+#else
+    (void)ctx; (void)set_key; (void)tmpl_name; (void)with_layout; (void)view_model_json;
+    return cfire::make_error("template rendering requires libtako");
 #endif
 }
 
@@ -874,9 +1110,9 @@ public:
                 tako_c_free(res);
                 return cfire::make_error(err);
             }
-            std::vector<std::byte> bytes(res.len);
+            std::string bytes;
             if (res.len > 0 && res.data) {
-                std::memcpy(bytes.data(), res.data, res.len);
+                bytes.assign(res.data, res.len);
             }
             tako_c_free(res);
             return Blob{.data = std::move(bytes), .content_type = "application/octet-stream"};
@@ -887,11 +1123,7 @@ public:
         auto& b = detail::local_store().buckets[name_];
         auto it = b.find(std::string(key));
         if (it == b.end()) return cfire::make_error(not_found("not found"));
-        std::vector<std::byte> bytes(it->second.first.size());
-        if (!bytes.empty()) {
-            std::memcpy(bytes.data(), it->second.first.data(), bytes.size());
-        }
-        return Blob{.data = std::move(bytes), .content_type = it->second.second};
+        return Blob{.data = it->second.first, .content_type = it->second.second};
     }
 
     std::expected<void, cfire::Error> remove(Ctx ctx, std::string_view key) const {
@@ -1243,6 +1475,53 @@ public:
 
     std::expected<void, cfire::Error> drain_queues() const { return drain(); }
 
+    void set_host(std::string_view host) const {
+#ifdef CFIRE_HAS_LIBTAKO
+        if (app_id != 0) tako_c_testapp_set_host(app_id, std::string(host).c_str());
+#else
+        (void)host;
+#endif
+    }
+
+    void advance(int64_t ms) const {
+#ifdef CFIRE_HAS_LIBTAKO
+        if (app_id != 0) tako_c_testapp_advance_clock(app_id, ms);
+#else
+        (void)ms;
+#endif
+    }
+
+    std::expected<void, cfire::Error> advance_cron(std::string_view name) const {
+#ifdef CFIRE_HAS_LIBTAKO
+        if (app_id != 0) {
+            tako_buf_t res = tako_c_testapp_advance_cron(app_id, std::string(name).c_str());
+            if (res.status != 0) {
+                std::string err = res.err ? res.err : "advance_cron failed";
+                tako_c_free(res);
+                return cfire::make_error(err);
+            }
+            tako_c_free(res);
+        }
+#else
+        (void)name;
+#endif
+        return {};
+    }
+
+    void fail_next(std::string_view backend, int32_t n = 1) const {
+#ifdef CFIRE_HAS_LIBTAKO
+        if (app_id != 0) tako_c_testapp_fail_next(app_id, std::string(backend).c_str(), n);
+#else
+        (void)backend; (void)n;
+#endif
+    }
+
+    void clear_faults() const {
+#ifdef CFIRE_HAS_LIBTAKO
+        if (app_id != 0) tako_c_testapp_clear_faults(app_id);
+#endif
+    }
+
     void close() {
 #ifdef CFIRE_HAS_LIBTAKO
         if (app_id != 0) {
@@ -1330,6 +1609,9 @@ inline auto api(std::string_view /*route*/, Fn&& fn, RouteOpts /*opts*/ = {}) { 
 template <typename Fn>
 inline auto page(std::string_view /*route*/, Fn&& fn, RouteOpts /*opts*/ = {}) { return std::forward<Fn>(fn); }
 
+template <typename Fn>
+inline auto webhook(std::string_view /*route*/, Fn&& fn, RouteOpts /*opts*/ = {}) { return std::forward<Fn>(fn); }
+
 template <typename Q, typename Fn>
 inline auto worker(const Q& q, Fn&& fn) {
     if constexpr (requires { q.name_; }) {
@@ -1377,10 +1659,15 @@ template <typename Fn>
 inline auto singleton(Fn&& fn) { return std::forward<Fn>(fn); }
 
 inline ServiceOpts service(std::string_view /*name*/, ServiceOpts opts = {}) { return opts; }
+inline ServiceOpts service(ServiceOpts opts) { return opts; }
 
 inline std::string role(std::string_view r) { return std::string(r); }
 inline std::string require_role(std::string_view r) { return std::string(r); }
 inline std::string auth(auto&&... /*providers*/) { return "auth"; }
+inline std::string alert_email(std::string_view /*addr*/) { return "email"; }
+inline std::string alert_webhook(std::string_view /*url*/) { return "webhook"; }
+inline std::string alert_topic(const auto& /*topic*/) { return "topic"; }
+inline std::string alert(auto&&... /*args*/) { return "alert"; }
 
 } // namespace cfire::tako
 

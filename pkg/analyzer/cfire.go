@@ -207,6 +207,7 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 
 				entityType, exists := typesByName[gv.TypeArg]
 				var indexes []string
+				var ttlField string
 				if exists {
 					var idFields []cfireOutlineField
 					for _, fld := range entityType.Fields {
@@ -216,6 +217,8 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 							idFields = append(idFields, fld)
 						} else if etag == "index" {
 							indexes = append(indexes, fld.Name)
+						} else if etag == "ttl" {
+							ttlField = fld.Name
 						}
 					}
 
@@ -241,13 +244,14 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 				}
 
 				graph.Resources = append(graph.Resources, Resource{
-					Kind:    "entity",
-					Name:    resName,
-					Var:     gv.Name,
-					Package: pkgName,
-					Type:    gv.TypeArg,
-					Indexes: indexes,
-					Pos:     pos,
+					Kind:     "entity",
+					Name:     resName,
+					Var:      gv.Name,
+					Package:  pkgName,
+					Type:     gv.TypeArg,
+					Indexes:  indexes,
+					TTLField: ttlField,
+					Pos:      pos,
 				})
 
 			case "bucket", "queue", "topic", "cache", "lock", "secret", "counter", "histogram", "site", "job", "disk", "flag", "audit", "push", "docs":
@@ -292,18 +296,120 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 				graph.Resources = append(graph.Resources, res)
 
 			case "auth":
-				providers := gv.Args
+				var providers []string
+				for _, arg := range gv.Args {
+					a := strings.TrimSpace(arg)
+					if a == "google" || a == "email" {
+						providers = append(providers, a)
+					}
+				}
 				if len(providers) == 0 {
 					providers = []string{"google"}
 				}
+				rawOpts := strings.Join(gv.Args, " ") + " " + cfireDeclSource(p, gv.Line)
+				oauthEnabled := cfireOAuthRe.MatchString(rawOpts)
 				graph.Resources = append(graph.Resources, Resource{
 					Kind:      "auth",
 					Name:      "auth",
 					Var:       gv.Name,
 					Package:   pkgName,
 					Providers: providers,
+					OAuth:     oauthEnabled,
 					Pos:       pos,
 				})
+
+			case "service":
+				rawOpts := strings.Join(gv.Args, " ") + " " + cfireDeclSource(p, gv.Line)
+				dom, doms := parseCfireServiceDomains(rawOpts, pos, &errs)
+				graph.Resources = append(graph.Resources, Resource{
+					Kind:    "service",
+					Name:    gv.Name,
+					Var:     pkgName + "." + gv.Name,
+					Package: pkgName,
+					Domain:  dom,
+					Domains: doms,
+					Pos:     pos,
+				})
+
+			case "alert_email", "alert_webhook", "alert_topic":
+				target := ""
+				if len(gv.Args) > 0 {
+					target = gv.Args[0]
+				}
+				ck := map[string]string{
+					"alert_email":   "email",
+					"alert_webhook": "webhook_tokenauth",
+					"alert_topic":   "pubsub",
+				}[ctor]
+				graph.Resources = append(graph.Resources, Resource{
+					Kind:        "channel",
+					Name:        gv.Name,
+					ChannelKind: ck,
+					Target:      target,
+					Var:         pkgName + "." + gv.Name,
+					Package:     pkgName,
+					Pos:         pos,
+				})
+
+			case "alert":
+				graph.Resources = append(graph.Resources, Resource{
+					Kind:    "alert",
+					Name:    gv.Name,
+					Var:     pkgName + "." + gv.Name,
+					Package: pkgName,
+					Pos:     pos,
+				})
+
+			case "webhook":
+				route := ""
+				if len(gv.Args) > 0 {
+					route = gv.Args[0]
+				}
+				if route == "" {
+					errs = append(errs, &Error{
+						Pos:  pos,
+						Msg:  "tako.webhook route must be a non-empty string literal",
+						Rule: "const-route",
+					})
+				} else {
+					routePath := route
+					if i := strings.IndexByte(routePath, ' '); i >= 0 {
+						routePath = routePath[i+1:]
+					}
+					if strings.HasPrefix(routePath, "/_tako/") || routePath == "/_tako" {
+						errs = append(errs, &Error{
+							Pos:  pos,
+							Msg:  fmt.Sprintf("route %q is inside /_tako/, which tako reserves — choose a path outside it", route),
+							Rule: "reserved-prefix",
+						})
+					}
+				}
+				rawOpts := strings.Join(gv.Args[1:], " ") + " " + cfireDeclSource(p, gv.Line)
+				ro := parseCfireRouteOpts(rawOpts)
+				if ro.requiresAuth || ro.policy != "" || ro.private || ro.maxAge > 0 || ro.tool != "" {
+					errs = append(errs, &Error{
+						Pos:  pos,
+						Msg:  fmt.Sprintf("tako.Webhook route %q cannot set SignIn, Allow, Private, MaxAge, or Tool — webhooks authenticate via provider signatures, not sessions", route),
+						Rule: "webhook-route",
+					})
+				}
+				hookFn := ""
+				if len(gv.Args) > 1 {
+					hookFn = strings.TrimSpace(gv.Args[1])
+				}
+				h := Handler{
+					Kind:       "webhook",
+					Var:        gv.Name,
+					FuncName:   hookFn,
+					Package:    pkgName,
+					Service:    defaultSvc,
+					Route:      route,
+					ReqType:    "tako.WebhookReq",
+					Idempotent: ro.idempotent,
+					Pos:        pos,
+				}
+				graph.Handlers = append(graph.Handlers, h)
+				serviceHandlerMap[defaultSvc] = append(serviceHandlerMap[defaultSvc], gv.Name)
 
 			case "role":
 				if len(gv.Args) > 0 && gv.Args[0] != "" {
@@ -413,18 +519,34 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 					}
 				}
 
+				rawOpts := strings.Join(gv.Args[2:], " ") + " " + cfireDeclSource(p, gv.Line)
+				ro := parseCfireRouteOpts(rawOpts)
+				resBlob := resType == "Blob" || resType == "tako.Blob" || resType == "tako::Blob"
+				toolSchema := ""
+				if ro.tool != "" {
+					toolSchema = `{"type":"object"}`
+				}
 				h := Handler{
-					Kind:     ctor,
-					Var:      gv.Name,
-					Package:  pkgName,
-					Service:  defaultSvc,
-					Route:    route,
-					ReqType:  reqType,
-					ReqRef:   reqType,
-					ResRef:   resType,
-					Bindings: bindings,
-					HasBody:  hasBody,
-					Pos:      pos,
+					Kind:         ctor,
+					Var:          gv.Name,
+					FuncName:     handlerName,
+					Package:      pkgName,
+					Service:      defaultSvc,
+					Route:        route,
+					ReqType:      reqType,
+					ReqRef:       reqType,
+					ResRef:       resType,
+					Bindings:     bindings,
+					HasBody:      hasBody,
+					ResBlob:      resBlob,
+					RequiresAuth: ro.requiresAuth || ro.policy != "",
+					Policy:       ro.policy,
+					Private:      ro.private,
+					MaxAge:       ro.maxAge,
+					Idempotent:   ro.idempotent,
+					Tool:         ro.tool,
+					ToolSchema:   toolSchema,
+					Pos:          pos,
 				}
 				graph.Handlers = append(graph.Handlers, h)
 				serviceHandlerMap[defaultSvc] = append(serviceHandlerMap[defaultSvc], gv.Name)
@@ -458,10 +580,15 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 					}
 				}
 				svcName := strings.ToLower(gv.Name)
+				workerFn := ""
+				if len(gv.Args) > 1 {
+					workerFn = strings.TrimSpace(gv.Args[1])
+				}
 				h := Handler{
-					Kind:    "worker",
-					Var:     gv.Name,
-					Package: pkgName,
+					Kind:     "worker",
+					Var:      gv.Name,
+					FuncName: workerFn,
+					Package:  pkgName,
 					Service: svcName,
 					Binding: queueBinding,
 					ReqType: reqType,
@@ -500,9 +627,14 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 					}
 				}
 				svcName := strings.ToLower(gv.Name)
+				subFn := ""
+				if len(gv.Args) > 1 {
+					subFn = strings.TrimSpace(gv.Args[1])
+				}
 				h := Handler{
 					Kind:        "subscribe",
 					Var:         gv.Name,
+					FuncName:    subFn,
 					Package:     pkgName,
 					Service:     svcName,
 					Binding:     topicBinding,
@@ -519,9 +651,14 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 				if len(gv.Args) > 0 {
 					schedule = gv.Args[0]
 				}
+				cronFn := ""
+				if len(gv.Args) > 1 {
+					cronFn = strings.TrimSpace(gv.Args[1])
+				}
 				h := Handler{
 					Kind:     "cron",
 					Var:      gv.Name,
+					FuncName: cronFn,
 					Package:  pkgName,
 					Service:  defaultSvc,
 					Schedule: schedule,
@@ -559,10 +696,15 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 					}
 				}
 				svcName := strings.ToLower(gv.Name)
+				runnerFn := ""
+				if len(gv.Args) > 1 {
+					runnerFn = strings.TrimSpace(gv.Args[1])
+				}
 				h := Handler{
-					Kind:    "job",
-					Var:     gv.Name,
-					Package: pkgName,
+					Kind:     "job",
+					Var:      gv.Name,
+					FuncName: runnerFn,
+					Package:  pkgName,
 					Service: svcName,
 					Binding: jobBinding,
 					ReqType: reqType,
@@ -574,10 +716,15 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 
 			case "singleton":
 				svcName := strings.ToLower(gv.Name)
+				singletonFn := ""
+				if len(gv.Args) > 0 {
+					singletonFn = strings.TrimSpace(gv.Args[0])
+				}
 				h := Handler{
-					Kind:    "singleton",
-					Var:     gv.Name,
-					Package: pkgName,
+					Kind:     "singleton",
+					Var:      gv.Name,
+					FuncName: singletonFn,
+					Package:  pkgName,
 					Service: svcName,
 					Pos:     pos,
 				}
@@ -622,6 +769,13 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 			Job:       wh.Kind == "job",
 			Singleton: wh.Kind == "singleton",
 		})
+	}
+
+	applyDomains(graph, &errs)
+	checkRouteConflicts(graph, &errs)
+	checkMixedIngress(graph.Handlers, &errs)
+	if len(errs) > 0 {
+		return nil, errs
 	}
 
 	return &TypedGraph{
@@ -737,4 +891,80 @@ func parseCfireDocsOpts(raw string) (map[string]string, []string) {
 		cfg["public"] = "true"
 	}
 	return cfg, slices
+}
+
+var (
+	cfireOAuthRe      = regexp.MustCompile(`(?:\.?oauth)\s*[:=]\s*true\b`)
+	cfireDomainRe     = regexp.MustCompile(`(?:\.?domain)\s*[:=]\s*"([^"]+)"`)
+	cfireDomainsRe    = regexp.MustCompile(`(?:\.?domains)\s*[:=]\s*\[([^\]]*)\]`)
+	cfireQuotedItemRe = regexp.MustCompile(`"([^"]+)"`)
+	cfireSignInRe     = regexp.MustCompile(`(?:\.?sign_in)\s*[:=]\s*true\b`)
+	cfirePrivateRe    = regexp.MustCompile(`(?:\.?private)\s*[:=]\s*true\b`)
+	cfireIdempRe      = regexp.MustCompile(`(?:\.?idempotent)\s*[:=]\s*true\b`)
+	cfireAllowRe      = regexp.MustCompile(`(?:\.?allow)\s*[:=]\s*"?([A-Za-z0-9_]+)"?`)
+	cfireMaxAgeRe     = regexp.MustCompile(`(?:\.?max_age)\s*[:=]\s*(\d+)`)
+	cfireToolRe       = regexp.MustCompile(`(?:\.?tool)\s*[:=]\s*"([^"]+)"`)
+)
+
+func parseCfireServiceDomains(raw, pos string, errs *ErrorList) (string, []string) {
+	var all []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		if d == "" || seen[d] {
+			return
+		}
+		if why := domainProblem(d); why != "" {
+			*errs = append(*errs, &Error{
+				Pos:  pos,
+				Msg:  "tako.ServiceConfig.Domain " + why,
+				Rule: "domain",
+			})
+			return
+		}
+		seen[d] = true
+		all = append(all, d)
+	}
+	if m := cfireDomainRe.FindStringSubmatch(raw); len(m) > 1 {
+		add(m[1])
+	}
+	if m := cfireDomainsRe.FindStringSubmatch(raw); len(m) > 1 {
+		for _, item := range cfireQuotedItemRe.FindAllStringSubmatch(m[1], -1) {
+			if len(item) > 1 {
+				add(item[1])
+			}
+		}
+	}
+	if len(all) == 0 {
+		return "", nil
+	}
+	if len(all) == 1 {
+		return all[0], nil
+	}
+	return all[0], all
+}
+
+type cfireRouteOpts struct {
+	requiresAuth bool
+	policy       string
+	private      bool
+	maxAge       int
+	idempotent   bool
+	tool         string
+}
+
+func parseCfireRouteOpts(raw string) cfireRouteOpts {
+	var out cfireRouteOpts
+	out.requiresAuth = cfireSignInRe.MatchString(raw)
+	out.private = cfirePrivateRe.MatchString(raw)
+	out.idempotent = cfireIdempRe.MatchString(raw)
+	if m := cfireAllowRe.FindStringSubmatch(raw); len(m) > 1 && m[1] != "nil" {
+		out.policy = m[1]
+	}
+	if m := cfireMaxAgeRe.FindStringSubmatch(raw); len(m) > 1 {
+		fmt.Sscanf(m[1], "%d", &out.maxAge)
+	}
+	if m := cfireToolRe.FindStringSubmatch(raw); len(m) > 1 {
+		out.tool = m[1]
+	}
+	return out
 }

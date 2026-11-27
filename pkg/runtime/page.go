@@ -36,6 +36,7 @@ type handlerConf struct {
 	idempotent             bool
 	rateLimitRequests      int
 	rateLimitWindowSeconds int
+	pathParams             []string
 }
 
 // RequireAuth enforces Route.SignIn: no valid session → 401 before
@@ -82,6 +83,39 @@ const csrfRejection = "CSRF token missing or invalid — forms need {{ csrf }}"
 // (styled error pages are a later slice): explicit statuses as-is,
 // everything else an opaque 500 with the request id logged.
 func PageHandler[Req any](e tako.Endpoint[Req, tako.HTML], decode func(*http.Request) (Req, error), opts ...HandlerOption) http.Handler {
+	return servePageCore(opts, func(r *http.Request, ctx *requestCtx) ([]byte, string, int, bool, string, error) {
+		var req Req
+		if decode != nil {
+			var err error
+			if req, err = decode(r); err != nil {
+				return nil, "", 0, false, "", err
+			}
+		}
+		res, err := e.Call(ctx, req)
+		if err != nil {
+			return nil, "", 0, false, "", err
+		}
+		markup, redirect, status, fragment := hooks.HTMLParts(res)
+		ct := "text/html; charset=utf-8"
+		if hooks.HTMLContentType != nil {
+			if custom := hooks.HTMLContentType(res); custom != "" {
+				ct = custom
+			}
+		}
+		return markup, redirect, status, fragment, ct, nil
+	})
+}
+
+// PageRawHandler adapts a raw HTML/redirect callback (such as the cfire bridge)
+// through the same session, CSRF, security header, RateLimit, and Idempotent
+// pipeline as PageHandler.
+func PageRawHandler(fn func(ctx tako.Ctx, r *http.Request) (markup []byte, redirect string, status int, fragment bool, contentType string, err error), opts ...HandlerOption) http.Handler {
+	return servePageCore(opts, func(r *http.Request, ctx *requestCtx) ([]byte, string, int, bool, string, error) {
+		return fn(ctx, r)
+	})
+}
+
+func servePageCore(opts []HandlerOption, call func(r *http.Request, ctx *requestCtx) (markup []byte, redirect string, status int, fragment bool, contentType string, err error)) http.Handler {
 	var conf handlerConf
 	for _, o := range opts {
 		o(&conf)
@@ -147,6 +181,7 @@ func PageHandler[Req any](e tako.Endpoint[Req, tako.HTML], decode func(*http.Req
 		// it by itself; handlers do).
 		ctx := &requestCtx{Context: rctx, log: requestLogger(r, reqID),
 			client: clientOf(r),
+			req:    requestOf(r),
 			isHTMX: r.Header.Get("HX-Request") == "true"}
 		if session != nil {
 			u := session.user()
@@ -156,20 +191,11 @@ func PageHandler[Req any](e tako.Endpoint[Req, tako.HTML], decode func(*http.Req
 		}
 
 		runWithSafety(w, r, rctx, session, reqID, true, conf, func(w http.ResponseWriter) {
-			var req Req
-			if decode != nil {
-				var err error
-				if req, err = decode(r); err != nil {
-					pageError(w, r, ctx, reqID, err, conf.policy)
-					return
-				}
-			}
-			res, err := e.Call(ctx, req)
+			markup, redirect, status, fragment, ct, err := call(r, ctx)
 			if err != nil {
 				pageError(w, r, ctx, reqID, err, conf.policy)
 				return
 			}
-			markup, redirect, status, fragment := hooks.HTMLParts(res)
 			if redirect != "" {
 				if ctx.isHTMX {
 					w.Header().Set("HX-Redirect", redirect)
@@ -183,11 +209,8 @@ func PageHandler[Req any](e tako.Endpoint[Req, tako.HTML], decode func(*http.Req
 				return
 			}
 			h := w.Header()
-			ct := "text/html; charset=utf-8"
-			if hooks.HTMLContentType != nil {
-				if custom := hooks.HTMLContentType(res); custom != "" {
-					ct = custom
-				}
+			if ct == "" {
+				ct = "text/html; charset=utf-8"
 			}
 			h.Set("Content-Type", ct)
 			h.Set("Cache-Control", cacheControl(conf.maxAge))

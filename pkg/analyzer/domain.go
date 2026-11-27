@@ -69,30 +69,64 @@ func domainArg(dir string, pkg *packages.Package, e ast.Expr, errs *ErrorList) s
 	return d
 }
 
-// applyDomains projects each package's tako.Service domain claim onto
-// its app service.
-//
-// There is no conflict rule and there cannot be one: WithDomain is
-// accepted only on tako.Service, and a package declares at most one
-// (tako/one-service). The single failure left is a domain in front of a
-// package where nothing serves public traffic.
+// applyDomains projects each package's tako.Service domain claim(s) onto
+// its app service and rejects duplicate domain ownership across packages.
 func applyDomains(graph *AppGraph, errs *ErrorList) {
+	claimedBy := map[string]string{} // domain -> declaring package path
 	for _, r := range graph.Resources {
-		if r.Kind != "service" || r.Domain == "" {
+		if r.Kind != "service" {
+			continue
+		}
+		all := mergeDomainList(r.Domain, r.Domains)
+		if len(all) == 0 {
 			continue
 		}
 		svc := mountingService(graph, r.Package)
 		if svc == nil {
+			msg := fmt.Sprintf("this package declares the domain %q, but nothing here serves public traffic — queue workers, topic subscribers, and jobs are reached over authenticated push or not at all, so the name would answer nothing; declare an API, Page or Site route here, or move the domain to the package that has one", all[0])
+			if len(all) > 1 {
+				msg = fmt.Sprintf("this package declares domains %v, but nothing here serves public traffic — queue workers, topic subscribers, and jobs are reached over authenticated push or not at all, so the names would answer nothing; declare an API, Page or Site route here, or move the domains to the package that has one", all)
+			}
 			*errs = append(*errs, &Error{
-				Pos: r.Pos,
-				Msg: fmt.Sprintf("this package declares the domain %q, but nothing here serves public traffic — queue workers, topic subscribers, and jobs are reached over authenticated push or not at all, so the name would answer nothing; declare an API, Page or Site route here, or move the domain to the package that has one",
-					r.Domain),
+				Pos:  r.Pos,
+				Msg:  msg,
 				Rule: "domain-unreachable",
 			})
 			continue
 		}
-		svc.Domain = r.Domain
+		for _, d := range all {
+			if prev, taken := claimedBy[d]; taken && prev != r.Package {
+				*errs = append(*errs, &Error{
+					Pos:  r.Pos,
+					Msg:  fmt.Sprintf("domain %q is already claimed by package %s — one domain maps to one service", d, prev),
+					Rule: "domain-conflict",
+				})
+				continue
+			}
+			claimedBy[d] = r.Package
+		}
+		svc.Domain = all[0]
+		if len(r.Domains) > 0 || len(all) > 1 {
+			svc.Domains = all
+		}
 	}
+}
+
+func mergeDomainList(single string, many []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	add(single)
+	for _, d := range many {
+		add(d)
+	}
+	return out
 }
 
 // mountingService is the service in pkgPath that mounts the package's
@@ -143,6 +177,30 @@ func extractService(dir string, pkg *packages.Package, name *ast.Ident, call *as
 			r.Domain = d
 		} else {
 			bad = true
+		}
+	}
+	if _, set := fieldOf(cfg, "Domains"); set {
+		ds, ok := stringSliceField(dir, pkg, cfg, "Domains", "ServiceConfig", errs)
+		if !ok {
+			bad = true
+		}
+		posExpr, _ := fieldOf(cfg, "Domains")
+		for _, d := range ds {
+			if why := domainProblem(d); why != "" {
+				*errs = append(*errs, &Error{
+					Pos:  relPos(dir, pkg.Fset, posExpr.Pos()),
+					Msg:  "tako.ServiceConfig.Domains " + why,
+					Rule: "domain",
+				})
+				bad = true
+			}
+		}
+		if len(ds) > 0 && !bad {
+			merged := mergeDomainList(r.Domain, ds)
+			if len(merged) > 0 {
+				r.Domain = merged[0]
+				r.Domains = merged
+			}
 		}
 	}
 	if e, set := fieldOf(cfg, "Profile"); set {

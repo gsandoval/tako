@@ -48,6 +48,7 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +68,20 @@ import (
 	"github.com/gsandoval/tako/pkg/backends/local"
 	"github.com/gsandoval/tako/pkg/runtime"
 )
+
+func init() {
+	// Eagerly initialize Go runtime process-wide FDs (e.g. timer/netpoll, /dev/urandom)
+	// before cfire test's per-test FD leak canary takes its baseline snapshot.
+	t := time.NewTimer(time.Nanosecond)
+	<-t.C
+	t.Stop()
+	_, _ = os.Hostname()
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+}
+
+//export tako_c_warmup
+func tako_c_warmup() {}
 
 // Global registries for C-ABI context and transaction handles
 var (
@@ -94,6 +109,7 @@ type testAppInstance struct {
 	dir        string
 	mux        *http.ServeMux
 	handlerMap map[string]http.Handler
+	host       string
 }
 
 func registerCtx(ctx context.Context, r *http.Request) uint64 {
@@ -296,7 +312,138 @@ func tako_c_mount_json(pattern *C.char, cb C.tako_http_cb, userData unsafe.Point
 
 	_ = requireAuth
 	_ = pol
-	globalMux.Handle(pat, handler)
+	globalMux.Handle(bridgeMuxPattern(pat), handler)
+}
+
+//export tako_c_mount_json_opts
+func tako_c_mount_json_opts(pattern *C.char, cb C.tako_http_cb, userData unsafe.Pointer, optsJson *C.char) {
+	pat := C.GoString(pattern)
+	opts := parseBridgeRouteOpts(goString(optsJson))
+	if opts.Tool != "" {
+		toolName := opts.ToolName
+		if toolName == "" {
+			toolName = strings.NewReplacer("/", "_", " ", "_", "{", "", "}", "").Replace(strings.ToLower(strings.TrimSpace(pat)))
+		}
+		mcpToolsMu.Lock()
+		registeredMCPTools = append(registeredMCPTools, runtime.MCPToolSpec{
+			Name:         toolName,
+			Description:  opts.Tool,
+			Route:        pat,
+			InputSchema:  opts.ToolSchema,
+			PathParams:   bridgePathParams(pat),
+			HasBody:      true,
+			RequiresAuth: opts.RequireAuth || opts.Policy != "",
+		})
+		mcpToolsMu.Unlock()
+	}
+
+	ep := tako.API(pat, func(ctx tako.Ctx, req bridgeRawReq) (json.RawMessage, error) {
+		ctxID := registerCtx(ctx, req.r)
+		defer unregisterCtx(ctxID)
+
+		var bodyBytes []byte
+		if req.r != nil && req.r.Body != nil {
+			var err error
+			bodyBytes, err = io.ReadAll(io.LimitReader(req.r.Body, 4<<20))
+			if err != nil {
+				return nil, tako.Errorf(http.StatusBadRequest, "%s", err.Error())
+			}
+		}
+		status, data, errMsg := invokeCHTTP(cb, userData, ctxID, req.r.Method, req.r.URL.Path, req.r.URL.RawQuery, bodyBytes)
+		if status >= 400 {
+			if errMsg == "" {
+				errMsg = http.StatusText(status)
+			}
+			return nil, tako.Errorf(status, "%s", errMsg)
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			return json.RawMessage("null"), nil
+		}
+		return json.RawMessage(data), nil
+	})
+	decode := func(r *http.Request) (bridgeRawReq, error) { return bridgeRawReq{r: r}, nil }
+	globalMux.Handle(bridgeMuxPattern(pat), runtime.JSONHandler(ep, decode, buildHandlerOptions(opts)...))
+}
+
+//export tako_c_mount_webhook
+func tako_c_mount_webhook(pattern *C.char, cb C.tako_http_cb, userData unsafe.Pointer, optsJson *C.char) {
+	pat := C.GoString(pattern)
+	opts := parseBridgeRouteOpts(goString(optsJson))
+	mountWebhookHandler(globalMux, pat, opts, func(ctxID uint64, method, urlPath, rawQuery string, body []byte) (int, []byte, string) {
+		return invokeCHTTP(cb, userData, ctxID, method, urlPath, rawQuery, body)
+	})
+}
+
+//export tako_c_mount_page
+func tako_c_mount_page(pattern *C.char, cb C.tako_http_cb, userData unsafe.Pointer, optsJson *C.char) {
+	pat := C.GoString(pattern)
+	opts := parseBridgeRouteOpts(goString(optsJson))
+	mountPageHandler(globalMux, pat, opts, func(ctxID uint64, method, urlPath, rawQuery string, body []byte) (int, []byte, string) {
+		return invokeCHTTP(cb, userData, ctxID, method, urlPath, rawQuery, body)
+	})
+}
+
+//export tako_c_mount_blob
+func tako_c_mount_blob(pattern *C.char, cb C.tako_http_cb, userData unsafe.Pointer, optsJson *C.char) {
+	pat := C.GoString(pattern)
+	opts := parseBridgeRouteOpts(goString(optsJson))
+	mountBlobHandler(globalMux, pat, opts, func(ctxID uint64, method, urlPath, rawQuery string, body []byte) (int, []byte, string) {
+		return invokeCHTTP(cb, userData, ctxID, method, urlPath, rawQuery, body)
+	})
+}
+
+//export tako_c_mount_site
+func tako_c_mount_site(dir *C.char, optsJson *C.char) {
+	mountSiteBridge(globalMux, goString(dir), goString(optsJson))
+}
+
+//export tako_c_mount_oauth
+func tako_c_mount_oauth(providersCsv *C.char) {
+	hasReservedMounts.Store(true)
+	var prov []string
+	for _, p := range strings.Split(goString(providersCsv), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			prov = append(prov, p)
+		}
+	}
+	runtime.MountOAuth(takoMux, prov...)
+}
+
+func invokeCHTTP(cb C.tako_http_cb, userData unsafe.Pointer, ctxID uint64, method, urlPath, rawQuery string, bodyBytes []byte) (int, []byte, string) {
+	cMethod := C.CString(method)
+	defer C.free(unsafe.Pointer(cMethod))
+	cPath := C.CString(urlPath)
+	defer C.free(unsafe.Pointer(cPath))
+	cRawQuery := C.CString(rawQuery)
+	defer C.free(unsafe.Pointer(cRawQuery))
+
+	var cBody *C.char
+	if len(bodyBytes) > 0 {
+		cBody = (*C.char)(C.CBytes(bodyBytes))
+		defer C.free(unsafe.Pointer(cBody))
+	}
+
+	cReq := C.tako_http_req_t{
+		method:    cMethod,
+		path:      cPath,
+		raw_query: cRawQuery,
+		body:      cBody,
+		body_len:  C.int32_t(len(bodyBytes)),
+		ctx_id:    C.uint64_t(ctxID),
+	}
+
+	res := C.invoke_http_cb(cb, cReq, userData)
+	defer tako_c_free(res)
+
+	var goBytes []byte
+	if res.data != nil && res.len > 0 {
+		goBytes = C.GoBytes(unsafe.Pointer(res.data), res.len)
+	}
+	errMsg := ""
+	if res.err != nil {
+		errMsg = C.GoString(res.err)
+	}
+	return int(res.status), goBytes, errMsg
 }
 
 //export tako_c_register_worker
@@ -338,24 +485,31 @@ func tako_c_register_worker(varName *C.char, queueName *C.char, cb C.tako_async_
 func tako_c_register_cron(varName *C.char, schedule *C.char, singleflight C.int32_t, cb C.tako_cron_cb, userData unsafe.Pointer) {
 	vName := C.GoString(varName)
 	sched := C.GoString(schedule)
-
-	_ = vName
 	_ = sched
 	_ = singleflight
-	_ = cb
-	_ = userData
+
+	cronFn := func(ctx context.Context) error {
+		ctxID := registerCtx(ctx, nil)
+		defer unregisterCtx(ctxID)
+		res := C.invoke_cron_cb(cb, C.uint64_t(ctxID), userData)
+		defer tako_c_free(res)
+		if res.status != 0 {
+			if res.err != nil {
+				return errors.New(C.GoString(res.err))
+			}
+			return fmt.Errorf("cron %s failed with status %d", vName, res.status)
+		}
+		return nil
+	}
+	cronHandlersMu.Lock()
+	cronHandlers[vName] = cronFn
+	cronHandlersMu.Unlock()
 }
 
 //export tako_c_serve
 func tako_c_serve(hasAuth C.int32_t, authProvidersCsv *C.char, hasBucket C.int32_t, hasCron C.int32_t, siteDir *C.char, siteOptsJson *C.char) C.int32_t {
-	_ = hasAuth
-	_ = authProvidersCsv
-	_ = hasBucket
-	_ = hasCron
-	_ = siteDir
-	_ = siteOptsJson
-
-	runtime.Serve(globalMux)
+	handler := buildReservedMuxIfNeeded(hasAuth != 0, goString(authProvidersCsv), hasBucket != 0, hasCron != 0, goString(siteDir), goString(siteOptsJson))
+	runtime.Serve(handler)
 	return 0
 }
 
@@ -386,6 +540,32 @@ func tako_c_req_param(ctxID C.uint64_t, kind *C.char, name *C.char) C.tako_buf_t
 		return makeErrBuf(400, fmt.Sprintf("unknown param kind %q", k))
 	}
 	return makeOkBuf([]byte(val))
+}
+
+//export tako_c_ctx_host
+func tako_c_ctx_host(ctxID C.uint64_t) C.tako_buf_t {
+	return makeOkBuf([]byte(ctxHostBridge(uint64(ctxID))))
+}
+
+//export tako_c_req_header
+func tako_c_req_header(ctxID C.uint64_t, name *C.char) C.tako_buf_t {
+	return makeOkBuf([]byte(ctxHeaderBridge(uint64(ctxID), goString(name))))
+}
+
+//export tako_c_site_prepare_set
+func tako_c_site_prepare_set(setKey *C.char, baseDir *C.char, overlayJson *C.char) C.tako_buf_t {
+	res := prepareSiteSetBridge(goString(setKey), goString(baseDir), goString(overlayJson))
+	return makeOkBuf([]byte(res))
+}
+
+//export tako_c_site_render_set
+func tako_c_site_render_set(ctxID C.uint64_t, setKey *C.char, tmplName *C.char, withLayout C.int32_t, viewModelJson *C.char) C.tako_buf_t {
+	ctx, _ := getCtx(uint64(ctxID))
+	html, err := renderSiteSetBridge(ctx, goString(setKey), goString(tmplName), withLayout != 0, goString(viewModelJson))
+	if err != nil {
+		return makeErrBuf(500, err.Error())
+	}
+	return makeOkBuf([]byte(html))
 }
 
 //export tako_c_ctx_user_json
@@ -973,6 +1153,9 @@ func tako_c_testapp_request(appID C.uint64_t, method *C.char, path *C.char, body
 	if err != nil {
 		return makeErrBuf(400, err.Error())
 	}
+	if inst, ok := val.(*testAppInstance); ok && inst.host != "" {
+		req.Host = inst.host
+	}
 	if userJson != nil {
 		req.Header.Set("X-Tako-Test-User", C.GoString(userJson))
 	}
@@ -982,7 +1165,11 @@ func tako_c_testapp_request(appID C.uint64_t, method *C.char, path *C.char, body
 		body:   new(strings.Builder),
 		code:   http.StatusOK,
 	}
-	globalMux.ServeHTTP(rec, req)
+	var root http.Handler = globalMux
+	if hasReservedMounts.Load() {
+		root = runtime.Reserved(takoMux, globalMux)
+	}
+	root.ServeHTTP(rec, req)
 
 	respBytes := []byte(rec.body.String())
 	cBuf := makeOkBuf(respBytes)
@@ -1011,6 +1198,59 @@ func tako_c_testapp_drain(appID C.uint64_t) C.tako_buf_t {
 		return makeErrBuf(500, err.Error())
 	}
 	return makeOkBuf(nil)
+}
+
+//export tako_c_testapp_set_host
+func tako_c_testapp_set_host(appID C.uint64_t, host *C.char) {
+	if val, ok := appRegistry.Load(uint64(appID)); ok {
+		val.(*testAppInstance).host = normalizeBridgeHost(goString(host))
+	}
+}
+
+//export tako_c_testapp_advance_clock
+func tako_c_testapp_advance_clock(appID C.uint64_t, ms C.int64_t) {
+	if val, ok := appRegistry.Load(uint64(appID)); ok {
+		val.(*testAppInstance).app.Dispatcher.Advance(time.Duration(ms) * time.Millisecond)
+	}
+}
+
+//export tako_c_testapp_advance_cron
+func tako_c_testapp_advance_cron(appID C.uint64_t, name *C.char) C.tako_buf_t {
+	_ = appID
+	cronName := goString(name)
+	cronHandlersMu.Lock()
+	fn, ok := cronHandlers[cronName]
+	cronHandlersMu.Unlock()
+	if !ok {
+		return makeErrBuf(404, fmt.Sprintf("cron %q not registered", cronName))
+	}
+	if err := fn(context.Background()); err != nil {
+		return makeErrBuf(500, err.Error())
+	}
+	return makeOkBuf(nil)
+}
+
+//export tako_c_testapp_fail_next
+func tako_c_testapp_fail_next(appID C.uint64_t, backend *C.char, n C.int32_t) {
+	_ = appID
+	b := strings.TrimSpace(goString(backend))
+	if b == "chaos" {
+		if val, ok := appRegistry.Load(uint64(appID)); ok {
+			val.(*testAppInstance).app.Dispatcher.EnableChaos(int64(n))
+		}
+		return
+	}
+	faultInjectMu.Lock()
+	faultInjectCounts[b] = int(n)
+	faultInjectMu.Unlock()
+}
+
+//export tako_c_testapp_clear_faults
+func tako_c_testapp_clear_faults(appID C.uint64_t) {
+	_ = appID
+	faultInjectMu.Lock()
+	faultInjectCounts = map[string]int{}
+	faultInjectMu.Unlock()
 }
 
 func makeCString(s string) *C.char {

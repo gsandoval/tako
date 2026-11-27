@@ -53,6 +53,10 @@ type Options struct {
 	Base string
 	// Repo, when non-empty, pushes each image to <Repo>/<service>.
 	Repo string
+	// SiteDir optionally bundles a static/template site directory into
+	// cfire service images at /app/<cleanRelDir>. Auto-detected from
+	// .tako/gen/<service>/site_dir.txt when empty.
+	SiteDir string
 }
 
 // Result describes one built (and possibly pushed) service image.
@@ -88,7 +92,8 @@ func Service(opts Options, service string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	img, err := assemble(base, bin, service, opts.App)
+	siteAbsDir, siteRelDir := resolveSiteDir(opts, service)
+	img, err := assemble(base, bin, service, opts.App, siteAbsDir, siteRelDir)
 	if err != nil {
 		return Result{}, err
 	}
@@ -176,11 +181,35 @@ func resolveBase(base string) (v1.Image, string, error) {
 	return img, pinned, nil
 }
 
+func resolveSiteDir(opts Options, service string) (absDir, relName string) {
+	raw := strings.TrimSpace(opts.SiteDir)
+	if raw == "" && opts.Dir != "" && service != "" {
+		if b, err := os.ReadFile(filepath.Join(opts.Dir, ".tako", "gen", service, "site_dir.txt")); err == nil {
+			raw = strings.TrimSpace(string(b))
+		}
+	}
+	if raw == "" {
+		return "", ""
+	}
+	rel := filepath.ToSlash(filepath.Clean(raw))
+	rel = strings.TrimPrefix(rel, "./")
+	if rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(raw) {
+		if filepath.IsAbs(raw) {
+			return raw, filepath.Base(raw)
+		}
+		return "", ""
+	}
+	if opts.Dir != "" {
+		return filepath.Join(opts.Dir, rel), rel
+	}
+	return raw, rel
+}
+
 // assemble appends the binary as the image's one extra layer and shapes
 // the config: entrypoint /app/<service>, deterministic timestamps,
 // tako labels (the reconciler's vocabulary starts here).
-func assemble(base v1.Image, bin, service, app string) (v1.Image, error) {
-	layer, err := binaryLayer(bin, service)
+func assemble(base v1.Image, bin, service, app, siteAbsDir, siteRelDir string) (v1.Image, error) {
+	layer, err := binaryLayer(bin, service, siteAbsDir, siteRelDir)
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +224,9 @@ func assemble(base v1.Image, bin, service, app string) (v1.Image, error) {
 	cfg = cfg.DeepCopy()
 	cfg.Config.Entrypoint = []string{"/app/" + service}
 	cfg.Config.Cmd = nil
+	if siteRelDir != "" {
+		cfg.Config.WorkingDir = "/app"
+	}
 	if cfg.Config.Labels == nil {
 		cfg.Config.Labels = map[string]string{}
 	}
@@ -207,8 +239,9 @@ func assemble(base v1.Image, bin, service, app string) (v1.Image, error) {
 	return mutate.ConfigFile(img, cfg)
 }
 
-// binaryLayer tars the binary at /app/<service> with a fixed timestamp.
-func binaryLayer(bin, service string) (v1.Layer, error) {
+// binaryLayer tars the binary at /app/<service> (and optional site directory
+// under /app/<siteRelDir>/...) with fixed timestamps.
+func binaryLayer(bin, service, siteAbsDir, siteRelDir string) (v1.Layer, error) {
 	raw, err := os.ReadFile(bin)
 	if err != nil {
 		return nil, err
@@ -228,12 +261,62 @@ func binaryLayer(bin, service string) (v1.Layer, error) {
 			}
 		}
 	}
+	if siteAbsDir != "" && siteRelDir != "" {
+		if err := appendSiteTreeToTar(tw, siteAbsDir, "app/"+strings.TrimSuffix(siteRelDir, "/")); err != nil {
+			return nil, err
+		}
+	}
 	if err := tw.Close(); err != nil {
 		return nil, err
 	}
 	blob := buf.Bytes()
 	return tarball.LayerFromOpener(func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(blob)), nil
+	})
+}
+
+func appendSiteTreeToTar(tw *tar.Writer, srcDir, tarPrefix string) error {
+	if _, err := os.Stat(srcDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		tarName := tarPrefix
+		if rel != "." {
+			tarName += "/" + filepath.ToSlash(rel)
+		}
+		if info.IsDir() {
+			return tw.WriteHeader(&tar.Header{
+				Name:     strings.TrimSuffix(tarName, "/") + "/",
+				Typeflag: tar.TypeDir,
+				Mode:     0o755,
+				ModTime:  epoch,
+			})
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     tarName,
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     int64(len(data)),
+			ModTime:  epoch,
+		}); err != nil {
+			return err
+		}
+		_, err = tw.Write(data)
+		return err
 	})
 }
 

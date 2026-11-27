@@ -166,6 +166,7 @@ func statusCtx(r *http.Request) tako.Ctx {
 		Context: r.Context(),
 		log:     requestLogger(r, reqID),
 		client:  clientOf(r),
+		req:     requestOf(r),
 		isHTMX:  r.Header.Get("HX-Request") == "true",
 	}
 	if session != nil {

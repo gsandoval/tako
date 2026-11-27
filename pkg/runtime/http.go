@@ -41,6 +41,9 @@ func JSONHandler[Req, Res any](e tako.Endpoint[Req, Res], decode func(*http.Requ
 		}
 		session := loadSession(r)
 		if conf.requireAuth && session == nil {
+			if oauthEnabled.Load() {
+				w.Header().Set("WWW-Authenticate", wwwAuthenticateHeader(r))
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authRequired})
 			return
 		}
@@ -53,6 +56,7 @@ func JSONHandler[Req, Res any](e tako.Endpoint[Req, Res], decode func(*http.Requ
 			Context: base,
 			log:     requestLogger(r, reqID),
 			client:  clientOf(r),
+			req:     requestOf(r),
 		}
 		if session != nil {
 			u := session.user()

@@ -598,7 +598,13 @@ identity directly.
 
 ## Not yet
 
-- Two providers: Google and email/password. No other OAuth providers.
+- Two sign-in providers: Google and email/password. Third-party external
+  OIDC providers are not configurable yet; when `AuthConfig{OAuth: true}`
+  is enabled (or implied by `tako.Auth` + `Route.Tool`), Tako exposes a
+  built-in **OAuth 2.1 + PKCE Authorization Server** (`/.well-known/oauth-protected-resource`,
+  `/.well-known/oauth-authorization-server`, `/_tako/oauth/register|authorize|token|revoke`)
+  backed by Identity Platform accounts and Tako `Role`/`Policy` rules for
+  CLIs and MCP clients.
 - **No event for an account created outside this app and never used.**
   `auth.FirstSignIn` catches such a person the moment they arrive;
   nothing catches an account nobody ever signs into. A true

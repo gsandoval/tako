@@ -16,8 +16,10 @@ func Summary(g *AppGraph) string {
 			foot = " + footprint (" + svc.Footprint.String() + ")"
 		}
 		domain := ""
-		if svc.Domain != "" {
-			domain = ", domain " + svc.Domain
+		if ds := svc.AllDomains(); len(ds) == 1 {
+			domain = ", domain " + ds[0]
+		} else if len(ds) > 1 {
+			domain = ", domains " + strings.Join(ds, ", ")
 		}
 		fmt.Fprintf(&b, "  service %s (package %s, profile %s%s%s)\n", svc.Name, svc.Package, svc.Profile, foot, domain)
 		for _, h := range g.Handlers {

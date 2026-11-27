@@ -102,6 +102,12 @@ func writeReservedMux(b *strings.Builder, g *analyzer.AppGraph, svc analyzer.Ser
 				fmt.Fprintf(b, "\truntime.RegisterRoles(%s)\n", quotedList(g.Roles))
 			}
 		}
+		if hasOAuth(g, svc) {
+			if commented {
+				b.WriteString("\n\t// Built-in OAuth 2.1 + PKCE Authorization Server for CLI/MCP clients.\n")
+			}
+			fmt.Fprintf(b, "\truntime.MountOAuth(takoMux, %s)\n", providerArgs(g))
+		}
 	}
 	if hasBucket(g, svc) {
 		if commented {
@@ -149,6 +155,24 @@ func hasAuth(g *analyzer.AppGraph) bool {
 		}
 	}
 	return false
+}
+
+// hasOAuth reports whether the service should mount Tako's built-in OAuth 2.1 server.
+func hasOAuth(g *analyzer.AppGraph, svc analyzer.Service) bool {
+	explicit := false
+	hasAuthDecl := false
+	for _, r := range g.Resources {
+		if r.Kind == "auth" {
+			hasAuthDecl = true
+			if r.OAuth {
+				explicit = true
+			}
+		}
+	}
+	if !hasAuthDecl {
+		return false
+	}
+	return explicit || hasMCP(g, svc)
 }
 
 // hasCron reports whether any cron handler runs in this service — it

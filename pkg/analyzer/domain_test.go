@@ -250,6 +250,108 @@ func TestTimeoutAndCPUResolveThroughOver(t *testing.T) {
 	}
 }
 
+func TestMultiDomainServiceAndConflicts(t *testing.T) {
+	t.Run("Domains list and union deduplication", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModule(t, dir, "shop", `
+var web = tako.Service(tako.ServiceConfig{
+	Domain:  "a.example.com",
+	Domains: []string{"b.example.com", "a.example.com", "c.example.com"},
+})
+
+var Home = tako.Page("GET /", home)
+func home(ctx tako.Ctx, _ struct{}) (tako.HTML, error) { return tako.HTML{}, nil }
+`)
+		graph, err := Analyze(Config{Dir: dir, Env: []string{"GOWORK=off"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(graph.Services) != 1 {
+			t.Fatalf("want 1 service, got %d", len(graph.Services))
+		}
+		svc := graph.Services[0]
+		if svc.Domain != "a.example.com" {
+			t.Errorf("svc.Domain = %q, want a.example.com", svc.Domain)
+		}
+		want := []string{"a.example.com", "b.example.com", "c.example.com"}
+		got := svc.AllDomains()
+		if len(got) != len(want) {
+			t.Fatalf("AllDomains() = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("AllDomains()[%d] = %q, want %q", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("Duplicate domain across packages rejected with domain-conflict", func(t *testing.T) {
+		dir := t.TempDir()
+		root, err := filepath.Abs("../..")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sumBytes, err := os.ReadFile("testdata/errors/authprovider/go.sum")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile := func(rel, content string) {
+			p := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile("go.mod", "module testapp\n\ngo 1.26\n\nrequire github.com/gsandoval/tako v0.0.0\n\nrequire (\n\tgo.etcd.io/bbolt v1.5.0 // indirect\n\tgolang.org/x/sys v0.47.0 // indirect\n)\n\nreplace github.com/gsandoval/tako => "+root+"\n")
+		writeFile("go.sum", string(sumBytes))
+		writeFile("a/a.go", `package a
+import "github.com/gsandoval/tako"
+var svc = tako.Service(tako.ServiceConfig{Domains: []string{"shared.example.com"}})
+var Ping = tako.API("GET /a", ping)
+func ping(ctx tako.Ctx, _ struct{}) (string, error) { return "a", nil }
+`)
+		writeFile("b/b.go", `package b
+import "github.com/gsandoval/tako"
+var svc = tako.Service(tako.ServiceConfig{Domains: []string{"other.example.com", "shared.example.com"}})
+var Ping = tako.API("GET /b", ping)
+func ping(ctx tako.Ctx, _ struct{}) (string, error) { return "b", nil }
+`)
+		_, err = Analyze(Config{Dir: dir, Env: []string{"GOWORK=off"}})
+		if err == nil || !strings.Contains(err.Error(), "tako/domain-conflict") {
+			t.Fatalf("expected tako/domain-conflict error, got: %v", err)
+		}
+	})
+
+	t.Run("Invalid domain in Domains rejected with tako/domain", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModule(t, dir, "bad", `
+var web = tako.Service(tako.ServiceConfig{Domains: []string{"good.example.com", "https://bad.example.com"}})
+var Ping = tako.API("GET /ping", ping)
+func ping(ctx tako.Ctx, _ struct{}) (string, error) { return "ok", nil }
+`)
+		_, err := Analyze(Config{Dir: dir, Env: []string{"GOWORK=off"}})
+		if err == nil || !strings.Contains(err.Error(), "tako/domain") {
+			t.Fatalf("expected tako/domain error, got: %v", err)
+		}
+	})
+
+	t.Run("Non-constant Domains slice rejected with tako/config-literal", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModule(t, dir, "dyn", `
+var dynHost = "dyn.example.com"
+var web = tako.Service(tako.ServiceConfig{Domains: []string{dynHost}})
+var Ping = tako.API("GET /ping", ping)
+func ping(ctx tako.Ctx, _ struct{}) (string, error) { return "ok", nil }
+`)
+		_, err := Analyze(Config{Dir: dir, Env: []string{"GOWORK=off"}})
+		if err == nil || !strings.Contains(err.Error(), "tako/config-literal") {
+			t.Fatalf("expected tako/config-literal error, got: %v", err)
+		}
+	})
+}
+
 func patchImports(t *testing.T, dir string) {
 	t.Helper()
 	p := filepath.Join(dir, "app.go")

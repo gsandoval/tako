@@ -18,6 +18,7 @@ var Registry = map[string]PrimitiveSpec{
 	// Handlers
 	"API":       {Ctor: "API", Kind: "api", IsHandler: true, RejectLocalDecl: true, MermaidShape: "box"},
 	"Page":      {Ctor: "Page", Kind: "page", IsHandler: true, RejectLocalDecl: true, MermaidShape: "box"},
+	"Webhook":   {Ctor: "Webhook", Kind: "webhook", IsHandler: true, RejectLocalDecl: true, MermaidShape: "box"},
 	"Worker":    {Ctor: "Worker", Kind: "worker", IsHandler: true, RejectLocalDecl: true, MermaidShape: "box"},
 	"Subscribe": {Ctor: "Subscribe", Kind: "subscribe", IsHandler: true, RejectLocalDecl: true, MermaidShape: "box"},
 	"Cron":      {Ctor: "Cron", Kind: "cron", IsHandler: true, RejectLocalDecl: true, MermaidShape: "box"},
@@ -120,6 +121,12 @@ var Registry = map[string]PrimitiveSpec{
 		Ctor: "Docs", Kind: "docs", RejectLocalDecl: true, PhysicalName: true, MermaidShape: "cylinder",
 		MethodVerbs: map[string]string{
 			"Serve": "read", "Render": "read", "LLMsTxt": "read",
+		},
+	},
+	"AI": {
+		Ctor: "AI", Kind: "ai", RejectLocalDecl: true, MermaidShape: "stadium",
+		MethodVerbs: map[string]string{
+			"Transcribe": "use", "Translate": "use", "Prompt": "use", "Embed": "use", "Generate": "use",
 		},
 	},
 }

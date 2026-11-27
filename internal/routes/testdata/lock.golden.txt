@@ -11,4 +11,10 @@ Signed	/_tako/api/signed/
 Cron	POST /_tako/api/cron/{cron}
 MCP	POST /_tako/api/mcp
 SignIn	GET /_tako/signin
+OAuthRegister	POST /_tako/oauth/register
+OAuthAuthorize	/_tako/oauth/authorize
+OAuthToken	POST /_tako/oauth/token
+OAuthRevoke	POST /_tako/oauth/revoke
+WellKnownProtectedResource	GET /.well-known/oauth-protected-resource
+WellKnownAuthServer	GET /.well-known/oauth-authorization-server
 dev-only	GET /_tako/z/dev

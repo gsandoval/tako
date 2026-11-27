@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -183,6 +185,32 @@ func API[Req, Res any](route string, fn func(Ctx, Req) (Res, error), cfg ...Rout
 // automatically on unsafe-method page routes.
 func Page[Req any](route string, fn func(Ctx, Req) (HTML, error), cfg ...Route) Endpoint[Req, HTML] {
 	return Endpoint[Req, HTML]{route: route, pkg: pkgOf(fn), cfg: cfg, fn: fn}
+}
+
+// WebhookReq carries the exact unparsed request bytes and incoming HTTP
+// headers to a signed webhook handler (Stripe-Signature, X-Pfy-Signature,
+// etc.), plus extracted route path parameters and URL query values.
+type WebhookReq struct {
+	Body    []byte
+	Headers http.Header
+	Params  map[string]string
+	Query   url.Values
+}
+
+// Webhook declares a signed inbound webhook endpoint (e.g. Stripe,
+// Printful, Printify). Unlike API and Page, Webhook delivers exact raw body
+// bytes (capped at 2 MiB -> 413) and headers, skips browser CSRF origin
+// checks, and never uses session auth. It satisfies Target for per-route
+// alerts and is omitted from generated browser clients.
+func Webhook(route string, fn func(Ctx, WebhookReq) error, cfg ...Route) Endpoint[WebhookReq, struct{}] {
+	return Endpoint[WebhookReq, struct{}]{
+		route: route,
+		pkg:   pkgOf(fn),
+		cfg:   cfg,
+		fn: func(ctx Ctx, req WebhookReq) (struct{}, error) {
+			return struct{}{}, fn(ctx, req)
+		},
+	}
 }
 
 // Worker binds fn as the single consumer of queue. Like every async

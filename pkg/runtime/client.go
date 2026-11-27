@@ -47,6 +47,26 @@ func clientOf(r *http.Request) tako.Client {
 	}
 }
 
+func requestOf(r *http.Request) tako.Request {
+	if r == nil {
+		return tako.Request{}
+	}
+	return tako.Request{Host: normalizeHost(r.Host)}
+}
+
+func normalizeHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	if parsed, _, err := net.SplitHostPort(h); err == nil {
+		h = parsed
+	} else {
+		h = strings.Trim(h, "[]")
+	}
+	return strings.ToLower(h)
+}
+
 func clientIP(r *http.Request) string {
 	var hops []string
 	for _, raw := range r.Header.Values("X-Forwarded-For") {

@@ -21,13 +21,16 @@ func FormStrings(r *net/http.Request, name string) []string
 func Idempotent() HandlerOption
 func JSONHandler[Req, Res any](e github.com/gsandoval/tako.Endpoint[Req, Res], decode func(*net/http.Request) (Req, error), opts ...HandlerOption) net/http.Handler
 func MCPHandler(appMux net/http.Handler, tools ...MCPToolSpec) net/http.Handler
+func MountOAuth(mux *net/http.ServeMux, _ ...string)
 func NewCtx(parent context.Context) github.com/gsandoval/tako.Ctx
 func PageHandler[Req any](e github.com/gsandoval/tako.Endpoint[Req, github.com/gsandoval/tako.HTML], decode func(*net/http.Request) (Req, error), opts ...HandlerOption) net/http.Handler
+func PageRawHandler(fn func(ctx github.com/gsandoval/tako.Ctx, r *net/http.Request) (markup []byte, redirect string, status int, fragment bool, contentType string, err error), opts ...HandlerOption) net/http.Handler
 func PathBool(r *net/http.Request, name string) (bool, error)
 func PathFloat64(r *net/http.Request, name string) (float64, error)
 func PathInt(r *net/http.Request, name string) (int, error)
 func PathInt64(r *net/http.Request, name string) (int64, error)
 func PathString(r *net/http.Request, name string) string
+func PrepareSiteSet(fsys io/fs.FS) (any, error)
 func PushHandler(name string, h github.com/gsandoval/tako.Handler) net/http.Handler
 func QueryBool(r *net/http.Request, name string) (bool, error)
 func QueryFloat64(r *net/http.Request, name string) (float64, error)
@@ -48,6 +51,7 @@ func RegisterTestMux(build func() net/http.Handler)
 func RegisterWorker(name string, h github.com/gsandoval/tako.Handler)
 func RemoteJSON[Req, Res any](ctx github.com/gsandoval/tako.Ctx, service string, base string, method string, path string, req Req) (Res, error)
 func RenderMarkdown(src string, trusted bool) ([]byte, error)
+func RenderSiteSet(ctx context.Context, candidate any, name string, withLayout bool, data any) ([]byte, error)
 func RequireAuth() HandlerOption
 func RequirePolicy(name string) HandlerOption
 func Reserved(framework net/http.Handler, app net/http.Handler) net/http.Handler
@@ -64,7 +68,9 @@ func SingletonHealth(name string) net/http.Handler
 func SiteHandler(fsys io/fs.FS, opts SiteOptions) net/http.Handler
 func StaleSessions(ctx context.Context, uid string) error
 func WaitIdle(timeout time.Duration) error
+func WebhookHandler(e github.com/gsandoval/tako.Endpoint[github.com/gsandoval/tako.WebhookReq, struct{}], opts ...HandlerOption) net/http.Handler
 func WithDevBar(next net/http.Handler) net/http.Handler
+func WithPathParams(names ...string) HandlerOption
 func WithRateLimit(requests int, windowSeconds int) HandlerOption
 type HandlerOption
 type MCPToolSpec

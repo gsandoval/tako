@@ -20,6 +20,9 @@ func projectGrantReason(role string) string {
 	if strings.HasPrefix(role, "roles/monitoring") {
 		return "every service exports requests and request_ms from the request middleware, and counters derive no usage edges — package-wide, like secrets"
 	}
+	if role == "roles/aiplatform.user" {
+		return "Vertex AI publisher models have no per-model IAM — scoped to services with a use edge on an AI resource"
+	}
 	return "GCP has no per-kind Datastore IAM"
 }
 
@@ -80,11 +83,11 @@ func printSecuritySummary(graph *analyzer.AppGraph, cfg provision.Config, desire
 			grantText = strings.Join(grants, ", ")
 		}
 		ingress := "public ingress"
-		if svc.Domain != "" {
+		if ds := svc.AllDomains(); len(ds) > 0 {
 			// A domain mapping does not close the run.app door — it adds a
 			// second one. Saying "public at blog.example.com" alone would
 			// read as a restriction that is not there.
-			ingress = "public ingress on " + svc.Domain + " AND its run.app URL (a domain mapping adds an address, it does not close one)"
+			ingress = "public ingress on " + strings.Join(ds, ", ") + " AND its run.app URL (a domain mapping adds an address, it does not close one)"
 		}
 		if !public[cfg.Name(svc.Name)] {
 			// The attempt count is declared now (tako.Delivery), so the
@@ -259,11 +262,10 @@ func jobRetriesOf(graph *analyzer.AppGraph, service string) int {
 // dishonest choice; a money ⚠ would be a false one.
 func warnDomains(graph *analyzer.AppGraph) {
 	for _, svc := range graph.Services {
-		if svc.Domain == "" {
-			continue
+		for _, d := range svc.AllDomains() {
+			fmt.Printf("  ⚠ %s answers on a Cloud Run domain mapping — Google ships these as preview and does not recommend them for production (latency); no standing charge. Moving %s to a load balancer later is a tako change, not a change to your code\n",
+				d, svc.Name)
 		}
-		fmt.Printf("  ⚠ %s answers on a Cloud Run domain mapping — Google ships these as preview and does not recommend them for production (latency); no standing charge. Moving %s to a load balancer later is a tako change, not a change to your code\n",
-			svc.Domain, svc.Name)
 	}
 }
 
@@ -286,62 +288,61 @@ func warnSiteShadows(dir string, graph *analyzer.AppGraph) {
 // DNS propagates picks up exactly where the certificate got to.
 func narrateDomains(ctx context.Context, graph *analyzer.AppGraph, domains *gcp.DomainMappings, dnsProject, dnsZone string) error {
 	for _, svc := range graph.Services {
-		if svc.Domain == "" {
-			continue
-		}
-		// Cloud Run fills status.resourceRecords a beat AFTER the create
-		// returns, so a straight read right after applying comes back
-		// empty — on the very first deploy, the one run that most needs
-		// the records printed. Wait briefly for them.
-		var st *gcp.Status
-		deadline := time.Now().Add(30 * time.Second)
-		for {
-			var err error
-			if st, err = domains.Status(ctx, svc.Domain); err != nil {
-				return err
-			}
-			if st.Ready || len(st.Records) > 0 || time.Now().After(deadline) {
-				break
-			}
-			time.Sleep(2 * time.Second)
-		}
-		if dnsProject != "" {
-			recs := st.Records
-			if len(recs) == 0 && strings.Count(svc.Domain, ".") > 1 {
-				sub := strings.SplitN(svc.Domain, ".", 2)[0]
-				recs = []gcp.Record{{Name: sub, Type: "CNAME", Data: "ghs.googlehosted.com."}}
-			}
-			if len(recs) > 0 {
-				if err := domains.C.EnsureDNSRecords(ctx, dnsProject, dnsZone, svc.Domain, recs, sayf); err != nil {
+		for _, d := range svc.AllDomains() {
+			// Cloud Run fills status.resourceRecords a beat AFTER the create
+			// returns, so a straight read right after applying comes back
+			// empty — on the very first deploy, the one run that most needs
+			// the records printed. Wait briefly for them.
+			var st *gcp.Status
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				var err error
+				if st, err = domains.Status(ctx, d); err != nil {
 					return err
 				}
+				if st.Ready || len(st.Records) > 0 || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(2 * time.Second)
 			}
-		}
-		switch {
-		case st.Ready:
-			fmt.Printf("\n  domain  %-24s certificate ACTIVE → https://%s\n", svc.Domain, svc.Domain)
-		case len(st.Records) > 0:
 			if dnsProject != "" {
-				fmt.Printf("\n  domain  %-24s DNS records provisioned in Cloud DNS (%s) — certificate provisioning (~15m)\n", svc.Domain, dnsProject)
-				continue
+				recs := st.Records
+				if len(recs) == 0 && strings.Count(d, ".") > 1 {
+					sub := strings.SplitN(d, ".", 2)[0]
+					recs = []gcp.Record{{Name: sub, Type: "CNAME", Data: "ghs.googlehosted.com."}}
+				}
+				if len(recs) > 0 {
+					if err := domains.C.EnsureDNSRecords(ctx, dnsProject, dnsZone, d, recs, sayf); err != nil {
+						return err
+					}
+				}
 			}
-			fmt.Printf("\n  domain  %-24s awaiting DNS\n", svc.Domain)
-			// Record names come back RELATIVE to the zone ("blog", not
-			// "blog.ker.gs"), which is what a registrar's host field wants
-			// — printing the FQDN would get "blog.ker.gs.ker.gs" created.
-			// So name the zone instead of rewriting the records.
-			fmt.Printf("    create these records in the DNS zone for %s:\n", gcp.ZoneOf(svc.Domain))
-			for _, r := range st.Records {
-				fmt.Printf("      %-28s %-6s %s\n", r.Name, r.Type, r.Data)
+			switch {
+			case st.Ready:
+				fmt.Printf("\n  domain  %-24s certificate ACTIVE → https://%s\n", d, d)
+			case len(st.Records) > 0:
+				if dnsProject != "" {
+					fmt.Printf("\n  domain  %-24s DNS records provisioned in Cloud DNS (%s) — certificate provisioning (~15m)\n", d, dnsProject)
+					continue
+				}
+				fmt.Printf("\n  domain  %-24s awaiting DNS\n", d)
+				// Record names come back RELATIVE to the zone ("blog", not
+				// "blog.ker.gs"), which is what a registrar's host field wants
+				// — printing the FQDN would get "blog.ker.gs.ker.gs" created.
+				// So name the zone instead of rewriting the records.
+				fmt.Printf("    create these records in the DNS zone for %s:\n", gcp.ZoneOf(d))
+				for _, r := range st.Records {
+					fmt.Printf("      %-28s %-6s %s\n", r.Name, r.Type, r.Data)
+				}
+				fmt.Printf("    then re-run tako deploy — the certificate provisions once the\n")
+				fmt.Printf("    records resolve (usually ~15 minutes, up to 24 hours).\n")
+			default:
+				reason := st.Reason
+				if reason == "" {
+					reason = "provisioning"
+				}
+				fmt.Printf("\n  domain  %-24s certificate %s — re-run tako deploy to check again\n", d, reason)
 			}
-			fmt.Printf("    then re-run tako deploy — the certificate provisions once the\n")
-			fmt.Printf("    records resolve (usually ~15 minutes, up to 24 hours).\n")
-		default:
-			reason := st.Reason
-			if reason == "" {
-				reason = "provisioning"
-			}
-			fmt.Printf("\n  domain  %-24s certificate %s — re-run tako deploy to check again\n", svc.Domain, reason)
 		}
 	}
 	return nil

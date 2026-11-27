@@ -31,6 +31,8 @@ type MCPToolSpec struct {
 	QueryParams []string
 	// HasBody reports whether untagged fields are sent in the JSON request body.
 	HasBody bool
+	// RequiresAuth reports whether the underlying endpoint requires authentication.
+	RequiresAuth bool
 }
 
 type mcpRequest struct {
@@ -72,12 +74,21 @@ type mcpCallResult struct {
 // trace spans apply identically to direct HTTP requests.
 func MCPHandler(appMux http.Handler, tools ...MCPToolSpec) http.Handler {
 	byName := make(map[string]MCPToolSpec, len(tools))
+	anyRequiresAuth := false
 	for _, t := range tools {
 		byName[t.Name] = t
+		if t.RequiresAuth {
+			anyRequiresAuth = true
+		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if oauthEnabled.Load() && anyRequiresAuth && loadSession(r) == nil {
+			w.Header().Set("WWW-Authenticate", wwwAuthenticateHeader(r))
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authRequired})
 			return
 		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
@@ -159,7 +170,12 @@ func MCPHandler(appMux http.Handler, tools ...MCPToolSpec) http.Handler {
 				return
 			}
 			RefineRoute(r, routes.MCP+":"+spec.Name)
-			res := invokeMCPTool(r, appMux, spec, callParams.Arguments)
+			statusCode, res := invokeMCPTool(r, appMux, spec, callParams.Arguments)
+			if statusCode == http.StatusUnauthorized && oauthEnabled.Load() {
+				w.Header().Set("WWW-Authenticate", wwwAuthenticateHeader(r))
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": authRequired})
+				return
+			}
 			writeMCPResult(w, req.ID, res)
 
 		default:
@@ -168,7 +184,7 @@ func MCPHandler(appMux http.Handler, tools ...MCPToolSpec) http.Handler {
 	})
 }
 
-func invokeMCPTool(origReq *http.Request, appMux http.Handler, spec MCPToolSpec, args map[string]json.RawMessage) mcpCallResult {
+func invokeMCPTool(origReq *http.Request, appMux http.Handler, spec MCPToolSpec, args map[string]json.RawMessage) (int, mcpCallResult) {
 	ctx, finish := trace.StartSpan(origReq.Context(), "mcp", spec.Name, "mcp.tool", spec.Name, "mcp.route", spec.Route)
 	status := http.StatusOK
 	var spanErr error
@@ -189,7 +205,7 @@ func invokeMCPTool(origReq *http.Request, appMux http.Handler, spec MCPToolSpec,
 		if !ok {
 			status = http.StatusBadRequest
 			spanErr = fmt.Errorf("missing required path parameter %q", param)
-			return mcpErrorResult(spanErr.Error())
+			return status, mcpErrorResult(spanErr.Error())
 		}
 		strVal := unquoteScalar(rawVal)
 		escaped := url.PathEscape(strVal)
@@ -232,7 +248,7 @@ func invokeMCPTool(origReq *http.Request, appMux http.Handler, spec MCPToolSpec,
 		if err != nil {
 			status = http.StatusBadRequest
 			spanErr = err
-			return mcpErrorResult(err.Error())
+			return status, mcpErrorResult(err.Error())
 		}
 		bodyReader = bytes.NewReader(encodedBody)
 	}
@@ -241,7 +257,7 @@ func invokeMCPTool(origReq *http.Request, appMux http.Handler, spec MCPToolSpec,
 	if err != nil {
 		status = http.StatusBadRequest
 		spanErr = err
-		return mcpErrorResult(err.Error())
+		return status, mcpErrorResult(err.Error())
 	}
 	if spec.HasBody {
 		subReq.Header.Set("Content-Type", "application/json")
@@ -282,13 +298,13 @@ func invokeMCPTool(origReq *http.Request, appMux http.Handler, spec MCPToolSpec,
 
 	if status >= 400 {
 		spanErr = fmt.Errorf("HTTP %d", status)
-		return mcpCallResult{
+		return status, mcpCallResult{
 			Content:           []mcpContentBlock{{Type: "text", Text: respText}},
 			StructuredContent: structured,
 			IsError:           true,
 		}
 	}
-	return mcpCallResult{
+	return status, mcpCallResult{
 		Content:           []mcpContentBlock{{Type: "text", Text: respText}},
 		StructuredContent: structured,
 		IsError:           false,

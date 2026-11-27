@@ -78,4 +78,5 @@ func (c rerootedCtx) MaybeUser() (User, bool) { return c.inner.MaybeUser() }
 func (c rerootedCtx) Log() *slog.Logger       { return c.inner.Log() }
 func (c rerootedCtx) IsHTMX() bool            { return c.inner.IsHTMX() }
 func (c rerootedCtx) Client() Client          { return c.inner.Client() }
+func (c rerootedCtx) Request() Request        { return c.inner.Request() }
 func (c rerootedCtx) Task() (int, int)        { return c.inner.Task() }

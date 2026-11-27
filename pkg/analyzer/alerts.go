@@ -665,7 +665,7 @@ func resolveSubject(pkg *packages.Package, arg ast.Expr, handlersByVar map[strin
 		switch h.Kind {
 		case "subscribe":
 			return "subscriber", h.Binding, qualified
-		case "api", "page":
+		case "api", "page", "webhook":
 			// The ROUTE is the matcher: request metrics carry a route
 			// label, which is what makes per-endpoint alerting possible.
 			return "route", h.Route, qualified

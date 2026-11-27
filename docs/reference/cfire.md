@@ -1,4 +1,4 @@
-# cfire (`core:tako`) — native C++23 systems SDK
+# cfire (`ext:tako`) — native C++23 systems SDK
 
 Tako supports writing services in **[cfire](https://cfire.memo.engineer)** (`.cf`), compiling [1-to-1 ISO C++23](https://cfire.memo.engineer/guide.html#chapter-1)
 business logic ([Systems Landscape](https://cfire.memo.engineer/#landscape) · [Performance & Comparison Matrix](https://cfire.memo.engineer/#benchmarks) · [Stdlib Catalog](https://cfire.memo.engineer/reference.html) · [GitHub](https://github.com/gsandoval/cfire)) into a single binary linked against Tako's Go runtime
@@ -6,7 +6,7 @@ and cloud backends via a static C-archive bridge (`libtako.a`).
 
 ## Declare
 
-Import `"core:tako"` and declare resources and handlers as top-level
+Import `"ext:tako"` and declare resources and handlers as top-level
 package bindings (from [examples/cfire-shortlink](../../examples/cfire-shortlink/shortlink.cf)
 and [examples/cfire-gallery](../../examples/cfire-gallery/gallery.cf)):
 
@@ -34,7 +34,7 @@ var (
 ```cfire
 package shortlink
 
-import "core:tako"
+import "ext:tako"
 
 Links   := tako.entity[Link]("links")
 Clicks  := tako.queue[ClickEvent]("clicks")
@@ -42,15 +42,15 @@ HotUrls := tako.cache[str]("hot-urls")
 Assets  := tako.bucket("assets")
 Uploads := tako.counter("uploads_total")
 
-CreateLink   := tako.api("POST /links", create_link)
-GetLink      := tako.api("GET /links/{code}", get_link)
-ProcessClick := tako.worker(Clicks, process_click)
-PruneExpired := tako.cron("0 * * * *", prune_expired)
+pub CreateLink   := tako.api("POST /links", create_link)
+pub GetLink      := tako.api(`GET /links/{code}`, get_link)
+pub ProcessClick := tako.worker(Clicks, process_click)
+pub PruneExpired := tako.cron("0 * * * *", prune_expired)
 ```
 
 Supported constructors mirror the Go SDK:
-- **Stateful & observability resources:** `tako.entity[T](name)`, `tako.bucket(name)`, `tako.disk(name [, opts])`, `tako.queue[T](name)`, `tako.topic[T](name)`, `tako.job[T](name)`, `tako.cache[T](name)`, `tako.lock(name)`, `tako.secret(name)`, `tako.counter(name)`, `tako.histogram(name)`, `tako.site(dir)`, `tako.auth()`, `tako.role(name)`.
-- **Handlers:** `tako.api(route, fn)`, `tako.page(route, fn)`, `tako.worker(queue_var, fn)`, `tako.subscribe(topic_var, fn)`, `tako.cron(schedule, fn)`, `tako.runner(job_var, fn)`, `tako.singleton(fn)`.
+- **Stateful & observability resources:** `tako.entity[T](name)`, `tako.bucket(name)`, `tako.disk(name [, opts])`, `tako.queue[T](name)`, `tako.topic[T](name)`, `tako.job[T](name)`, `tako.cache[T](name)`, `tako.lock(name)`, `tako.secret(name)`, `tako.counter(name)`, `tako.histogram(name)`, `tako.site(dir)`, `tako.service(...)`, `tako.auth(...)`, `tako.role(name)`, `tako.alert(...)`, `tako.alert_email(...)`.
+- **Handlers:** `tako.api(route, fn [, opts])`, `tako.page(route, fn [, opts])`, `tako.webhook(route, fn [, opts])`, `tako.worker(queue_var, fn)`, `tako.subscribe(topic_var, fn)`, `tako.cron(schedule, fn)`, `tako.runner(job_var, fn)`, `tako.singleton(fn)`.
 
 ```mermaid
 flowchart LR
@@ -195,9 +195,9 @@ as the Go analyzer (see [errors.md](errors.md)):
 
 ## Not yet
 
-- Server-rendered HTML templates (`tako.Page` with `templates/*.html`
-  and automatic CSRF form injection) and sanitized markdown rendering
-  remain Go-first; cfire services focus on JSON APIs, storage, queues,
-  caches, and background workers.
 - Cross-service typed RPC stub generation (`Endpoint.Call` across
   separate packages) is currently Go-only.
+- **Template & page parity:** `tako.page`, `tako.webhook`, `tako.Blob`,
+  multi-domain `tako.service`, `tako.prepare_site_set` / `tako.render_site_set`
+  (Go `html/template` + automatic `{{ csrf }}`), `ctx.host()`, and OAuth 2.1
+  (`oauth: true`) are supported through `libtako.a`.

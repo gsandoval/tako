@@ -51,7 +51,7 @@ func checkRouteConflicts(graph *AppGraph, errs *ErrorList) {
 		// Registered in declaration order, so the SECOND of a pair is
 		// the one reported — the one somebody just added.
 		for _, h := range graph.Handlers {
-			if h.Service != svc.Name || (h.Kind != "api" && h.Kind != "page") {
+			if h.Service != svc.Name || (h.Kind != "api" && h.Kind != "page" && h.Kind != "webhook") {
 				continue
 			}
 			if err := register(mux, MuxPattern(h.Route)); err != nil {

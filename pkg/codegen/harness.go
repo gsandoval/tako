@@ -46,7 +46,7 @@ func serviceHarness(g *analyzer.AppGraph, svc analyzer.Service) []byte {
 	}
 	routed := false
 	for _, h := range g.Handlers {
-		if h.Service == svc.Name && (h.Kind == "api" || h.Kind == "page") {
+		if h.Service == svc.Name && (h.Kind == "api" || h.Kind == "page" || h.Kind == "webhook") {
 			routed = true
 		}
 	}

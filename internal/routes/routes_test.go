@@ -53,7 +53,7 @@ func TestEveryMountIsInsideTheNamespace(t *testing.T) {
 		if i := strings.IndexByte(path, ' '); i >= 0 {
 			path = path[i+1:]
 		}
-		if !IsReserved(path) {
+		if !IsReserved(path) && !IsOAuthWellKnown(path) {
 			t.Errorf("%s mounts %q, which is outside %s", m.Name, path, Prefix)
 		}
 	}

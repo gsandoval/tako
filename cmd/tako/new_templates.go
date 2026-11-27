@@ -177,26 +177,26 @@ func TestHome(t *testing.T) {
 func cfireApp(pkg string) string {
 	return `package ` + pkg + `
 
-import "core:tako"
+import "ext:tako"
 
-type Greeting struct {
+pub type Greeting struct {
     message: str ` + "`json:\"message\"`" + `
 }
 
-type GreetReq struct {
+pub type GreetReq struct {
     name: str ` + "`path:\"name\"`" + `
 }
 
-type EmptyReq struct {}
+pub type EmptyReq struct {}
 
-Hello := tako.api("GET /hello", hello_handler)
-Greet := tako.api("GET /greet/{name}", greet_handler)
+pub Hello := tako.api("GET /hello", hello_handler)
+pub Greet := tako.api(` + "`GET /greet/{name}`" + `, greet_handler)
 
-fn hello_handler(ctx: tako.Ctx, req: EmptyReq) -> Greeting! {
+pub fn hello_handler(ctx: tako.Ctx, req: EmptyReq) -> Greeting! {
     return Greeting{message: "Hello from Tako in cfire!"}
 }
 
-fn greet_handler(ctx: tako.Ctx, req: GreetReq) -> Greeting! {
+pub fn greet_handler(ctx: tako.Ctx, req: GreetReq) -> Greeting! {
     if req.name == "nobody" {
         return Err(tako.not_found("not found"))
     }
