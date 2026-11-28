@@ -321,6 +321,9 @@ func deriveGrants(g *analyzer.AppGraph, cfg Config) []Object {
 		case "push":
 			// Mobile push notifications use FCM HTTP v1 API.
 			add(target{TargetProject, cfg.Project}, "roles/firebasecloudmessaging.admin", member)
+		case "ai":
+			// Vertex AI multimodal and embedding calls use aiplatform.user.
+			add(target{TargetProject, cfg.Project}, "roles/aiplatform.user", member)
 		}
 	}
 

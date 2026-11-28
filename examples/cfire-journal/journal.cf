@@ -44,7 +44,7 @@ fn home_page(ctx: tako.Ctx, req: EmptyReq) -> str! {
 }
 
 fn read_post(ctx: tako.Ctx, req: PostReq) -> Post! {
-    return try Posts.get(ctx, req.slug)
+    return Posts.get(ctx, req.slug)
 }
 
 fn create_post(ctx: tako.Ctx, req: CreatePostReq) -> Post! {
@@ -59,7 +59,7 @@ fn create_post(ctx: tako.Ctx, req: CreatePostReq) -> Post! {
         published: true,
         created:   ctx.now_unix(),
     }
-    try Posts.put(ctx, post)
+    Posts.put(ctx, post)
     return post
 }
 

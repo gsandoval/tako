@@ -24367,3 +24367,143 @@ API            one method: (*TemplateSet).Fragment
 **Shipped.** Filed by the app consuming FL23 within hours of it landing,
 which is the fastest a design mistake has ever come back — and both
 halves were promises the feature made and could not keep.
+
+---
+
+## P0 — DX proposal: Multi-domain services, host access, signed webhooks, OAuth 2.1 + PKCE, and `cfire` / `libtako.a` parity (2026-11-27) — APPROVED (Option C: `ctx.Request().Host`)
+
+Demanded by `mechadrop/storefront` (a multi-brand, 100% `cfire` e-commerce storefront on Tako + GCP) and general-purpose for every multi-tenant, webhook-driven, or MCP-enabled Tako app. Planned as five gated vertical slices (`P0.1`–`P0.5`), all implemented in Go (+ `sdk/cfire/include/tako.hpp`) inside `/Users/memo/Programming/tako`.
+
+### P0.1 — Multi-Domain Support (`ServiceConfig.Domains []string`)
+
+**Go surface (`config.go`, `service.go`):**
+```go
+type ServiceConfig struct {
+	Domain  string
+	Domains []string // Deduplicated union with Domain; each emits a Cloud Run KindDomainMapping
+
+	Profile   Profile
+	Footprint Footprint
+	Traffic   Traffic
+}
+
+func (s *ServiceHandle) Domains() []string
+```
+
+**`cfire` surface (`app.cf`):**
+```cfire
+Web := tako.service(
+	domains: []str{"admin.mechadrop.shop", "subzerodawnpatrol.com", "www.subzerodawnpatrol.com"},
+	profile: tako.ProfileLatency,
+)
+```
+
+**Analyzer errors:**
+- `path:line:col: tako.ServiceConfig.Domains must be a []string composite literal of string constants — got <expr> (tako/config-literal)`
+- `path:line:col: tako.ServiceConfig.Domains <domainProblem> (tako/domain)`
+- `path:line:col: domain "example.com" is already claimed by package <other> — one domain maps to one service (tako/domain-conflict)`
+- `path:line:col: this package declares domains [...], but nothing here serves public traffic ... (tako/domain-unreachable)`
+
+**CLI transcript (`tako deploy`):**
+```
+  domain  admin.mechadrop.shop       certificate ACTIVE → https://admin.mechadrop.shop
+  domain  subzerodawnpatrol.com      awaiting DNS
+    create these records in the DNS zone for subzerodawnpatrol.com: ...
+```
+
+**Cloud errors & permissions:** No new GCP APIs or IAM roles beyond existing `KindDomainMapping` (`roles/run.admin`, `gcloud domains verify` per apex) and `EnsureAuthClient` authorized-domains sync (extended to iterate all `svc.Domains`).
+
+---
+
+### P0.2 — Request Host Access (`ctx.Host() string` vs. `ctx.Client().Host`)
+
+**Proposed surface (Option 1 — recommended; alternative `ctx.Client().Host` flagged for DX sign-off):**
+```go
+// On tako.Ctx (ctx.go) — OR as Host string on tako.Client to keep Ctx's method set unchanged
+Host() string // lowercased, port-stripped r.Host; "" in Worker/Subscribe/Cron/Job/Singleton
+```
+
+**`cfire` surface:** `host := ctx.host()` (backed by `tako_c_ctx_host(ctx_id)`).
+
+**TestApp support:** `app.WithHost("subzero-dawn-patrol.localhost")` and HTTP `Host` header forwarding through `app.Handler()`.
+
+---
+
+### P0.3 — Dedicated Signed Inbound Webhooks (`tako.Webhook`)
+
+**Go surface (`handlers.go`):**
+```go
+type WebhookReq struct {
+	Body    []byte      // Exact raw bytes (2 MiB cap -> 413 Payload Too Large)
+	Headers http.Header // Exact incoming headers (Stripe-Signature, X-Pfy-Signature, etc.)
+	// Path(name string) string, Query(name string) string
+}
+
+func Webhook(route string, fn func(Ctx, WebhookReq) error, cfg ...Route) Endpoint[WebhookReq, struct{}]
+```
+
+**`cfire` surface:**
+```cfire
+StripeWebhook := tako.webhook("POST /webhooks/stripe", handle_stripe_webhook)
+```
+
+**Semantics & analyzer rules:**
+- Implements `tako.Target` so `tako.Alert(tako.RequestsErroring(StripeWebhook, 0.01), oncall)` works identically to `API`/`Page`.
+- Skips browser `isCrossSiteCookieRequest` CSRF block; automatically excluded from `tako gen client ts` (`Kind == "webhook"`).
+- Returns `200 OK` on `nil`, exact `HTTPStatus()` on `tako.Errorf(400|401, ...)`, and opaque `500` on unexpected errors (triggering provider retry).
+- Analyzer errors:
+  - `path:line:col: tako.Webhook route %q cannot set SignIn, Allow, Private, MaxAge, or Tool — webhooks authenticate via provider signatures, not sessions (tako/webhook-route)`
+  - Standard `tako/const-route`, `tako/reserved-prefix`, `tako/route-conflict`, `tako/package-level`.
+
+---
+
+### P0.4 — Built-In OAuth 2.1 + PKCE Authorization Server (`tako.Auth` + `Route.Tool`)
+
+**Go surface (`config.go`):**
+```go
+type AuthConfig struct {
+	Google          bool
+	Password        bool
+	FirstAdmin      RoleHandle
+	FirstAdminEmail string
+	DefaultRole     RoleHandle
+	InviteOnly      bool
+	// OAuth enables Tako's built-in OAuth 2.1 + PKCE server backed by Identity Platform
+	// users and tako.Role/Policy authorization (auto-implied when tako.Auth + Route.Tool coexist).
+	OAuth bool
+}
+```
+
+**Framework-mounted endpoints (zero GCP IAM required for CLI/MCP callers):**
+- `GET /.well-known/oauth-protected-resource` (RFC 9728) + `401 WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource"` on unauthenticated `POST /_tako/api/mcp` and `Route{SignIn/Allow}` API calls.
+- `GET /.well-known/oauth-authorization-server` (RFC 8414).
+- `POST /_tako/oauth/register` (RFC 7591 Dynamic Client Registration + strict `127.0.0.1` / `[::1]` loopback redirect validation for CLIs).
+- `GET` & `POST /_tako/oauth/authorize` (reuses Identity Platform sign-in + CSRF-protected consent page naming client, scopes, email, and live roles).
+- `POST /_tako/oauth/token` (`authorization_code` with mandatory `S256` PKCE + rotating `refresh_token` with replay/reuse family revocation; SHA-256 hashed tokens in Datastore `_tako_oauth_token` / `_tako_oauth_refresh` indexed by `uid`; live role refresh via `StaleSessions`).
+- `POST /_tako/oauth/revoke` (RFC 7009) + `DELETE /_tako/api/session` bearer support + `EndSessions`/`users.Disable`/`users.Delete` revoking all OAuth tokens.
+- `loadSession(r)` resolves `Authorization: Bearer <oauth-access-token>` identically across `tako.API`, `tako.Page`, `Endpoint.Call`, and `POST /_tako/api/mcp`.
+
+**Cloud errors & permissions:** Zero new GCP APIs or IAM roles — uses existing Datastore entity backend + Identity Platform user store.
+
+---
+
+### P0.5 — `core:tako` C-ABI & `cfire` Bridge Parity (`libtako.a`)
+
+Exposes `P0.1`–`P0.4` plus existing Go runtime primitives (`tako.Page` + Go `html/template` + `PrepareTemplates`, `tako.Blob`, `tako.Alert`, `entity:"ttl"`, `Route` options, `TestApp` chaos/clock/cron) across `pkg/analyzer/cfire.go`, `pkg/codegen/cfire.go`, `cmd/libtako/main.go`, `pkg/build/`, and `sdk/cfire/include/tako.hpp`:
+- `tako_c_mount_page` (`PageHandler` + automatic `{{ csrf }}` + `Redirect`/`RedirectPermanent`) and `tako_c_mount_blob` (`BlobHandler` + `MaxAge`/`ETag`).
+- `tako_c_site_prepare_set(set_key, overlay_json)` and `tako_c_site_render_set(ctx_id, set_key, tmpl_name, view_model_json)` calling `parseSiteTemplates` / `renderIn` on immutable cached `*siteSet` instances in Go `sync.Map` (never calling `UseTemplates`), returning structured `*tako.TemplateErrors` JSON on failure, with recursive `json.Number` -> `int64`/`float64` decoding.
+- `pkg/build` packages `tako.site(dir)` assets (`web/templates/` + `web/dist/`) into `gcr.io/distroless/cc-debian12:nonroot` for `cfire` services.
+
+### Non-goals
+- Wildcard Cloud Run domain mappings (`*.example.com`) — Cloud Run `DomainMapping` does not support wildcards; explicit subdomains are declared in `Domains`.
+- OAuth 2.1 `client_credentials` or non-PKCE `implicit`/`password` grants — only `authorization_code` (mandatory `S256` PKCE) and rotating `refresh_token`.
+- Cross-service `Endpoint.Call` stub generation in `cfire` (not required by single-app-service `mechadrop/storefront`).
+
+### P0.1 & P0.2 Verification Log
+- **P0.1 (`ServiceConfig.Domains` / `(*ServiceHandle).Domains()` / `tako/domain-conflict` / `tako/domain-unreachable`):** Implemented in `config.go`, `service.go`, `pkg/analyzer/{appgraph,config,domain,summary}.go`, `pkg/provision/desired.go`, `cmd/tako/{deploy,deploy_report,destroy}.go`, `docs/reference/{errors,domains}.md`, with multi-domain & cross-package conflict tests in `service_test.go`, `pkg/analyzer/domain_test.go`, `pkg/provision/domain_plan_test.go`.
+- **P0.2 (`ctx.Request().Host` + `app.WithHost` — Option C):** Implemented in `ctx.go`, `lock.go`, `testapp.go`, `pkg/runtime/{ctx,client,http,page,blob,status}.go`, `pkg/docserver/api.go`, `docs/reference/{api,domains}.md`, `testdata/sdk_lock.golden`, `docs/api/surface.txt`, with unit coverage in `extras_test.go` (`TestRequestHostCtx`) and `pkg/runtime/request_test.go`.
+- **Verified:** `go test . ./docs ./pkg/analyzer ./pkg/provision ./pkg/codegen ./pkg/clientgen ./pkg/docserver ./pkg/schemagen ./cmd/libtako`, `go test ./pkg/runtime -run 'TestRequestHost|TestNormalizeHost|TestRuntimeLock'`, and `go build ./cmd/tako` all passed.
+### P0.3, P0.4 & P0.5 Verification Log
+- **P0.3 (`tako.Webhook` / `WebhookReq` / `WebhookHandler` / `tako/webhook-route`):** Implemented in `handlers.go`, `pkg/runtime/{webhook,page,oneshot}.go`, `pkg/analyzer/{primitives,handlers,analyzer,conflicts,alerts,hints}.go`, `pkg/codegen/{mounts,harness}.go`, `pkg/provision/skew.go`, `pkg/docserver/api.go`, `docs/reference/{api,errors}.md`, with tests in `pkg/runtime/webhook_test.go`, `pkg/analyzer/webhook_test.go`, `pkg/clientgen/webhook_test.go`, and `pkg/codegen/oauth_webhook_test.go`.
+- **P0.4 (`AuthConfig.OAuth` + Built-in OAuth 2.1 & PKCE Server):** Implemented in `config.go`, `pkg/analyzer/{appgraph,site}.go`, `internal/routes/{routes,routes_test}.go`, `pkg/runtime/{oauth,reserved,session,http,mcp}.go`, `pkg/codegen/{wiring,mounts}.go`, `docs/reference/auth.md`, and golden locks (`testdata/sdk_lock.golden`, `docs/api/surface.txt`, `internal/routes/testdata/lock.golden.txt`, `pkg/runtime/testdata/runtime_lock.golden`), with end-to-end tests in `pkg/runtime/oauth_test.go`.
+- **P0.5 (`core:tako` C-ABI & `cfire` Bridge Parity):** Implemented in `pkg/runtime/{templates,page}.go`, `pkg/analyzer/cfire.go`, `pkg/codegen/cfire.go`, `cmd/libtako/{main,bridge}.go`, `sdk/cfire/include/tako.hpp`, `pkg/build/build.go`, `docs/reference/cfire.md`, with tests in `cmd/libtako/bridge_test.go`, `pkg/analyzer/cfire_parity_test.go`, `pkg/codegen/cfire_parity_test.go`, and `pkg/build/site_layer_test.go`.

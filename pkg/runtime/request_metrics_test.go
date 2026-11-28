@@ -1,12 +1,17 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/gsandoval/tako/internal/hooks"
+	"github.com/gsandoval/tako/pkg/backends/local"
 )
 
 type recordedMetrics struct {
@@ -28,7 +33,7 @@ func (m *recordedMetrics) Observe(_ context.Context, name string, labels map[str
 	m.dists = append(m.dists, record{name, labels, v})
 }
 
-func serveThrough(t *testing.T, mux *http.ServeMux, method, path string) *recordedMetrics {
+func serveThrough(t *testing.T, h http.Handler, method, path string) *recordedMetrics {
 	t.Helper()
 	m := &recordedMetrics{}
 	// The sink is the WIRED metrics backend, so a test that wants to see
@@ -38,7 +43,7 @@ func serveThrough(t *testing.T, mux *http.ServeMux, method, path string) *record
 	hooks.Metrics = m
 	t.Cleanup(func() { hooks.Metrics = prior })
 	rec := httptest.NewRecorder()
-	logRequests(mux).ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	logRequests(h).ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 	return m
 }
 
@@ -143,5 +148,71 @@ func TestUnrefinedRoutesKeepTheirPattern(t *testing.T) {
 	m := serveThrough(t, mux, http.MethodGet, "/api/photos")
 	if got := m.counters[0].labels["route"]; got != "GET /api/photos" {
 		t.Fatalf("route = %q", got)
+	}
+}
+
+// WithDevBar clones the request with context.WithValue before handing off to
+// the ServeMux; without copying r2.Pattern back onto r, every matched request on
+// an auth-enabled local service gets recorded as route=<unmatched>.
+func TestWithDevBarPreservesRoutePattern(t *testing.T) {
+	t.Setenv("TAKO_BACKEND", "local")
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /s/{storeId}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	m := serveThrough(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WithDevBar(mux).ServeHTTP(w, r)
+	}), http.MethodGet, "/s/dawnpatrol")
+
+	if len(m.counters) != 1 || m.counters[0].labels["route"] != "GET /s/{storeId}" {
+		t.Fatalf("counter route = %+v, want GET /s/{storeId}", m.counters)
+	}
+	if len(m.dists) != 1 || m.dists[0].labels["route"] != "GET /s/{storeId}" {
+		t.Fatalf("histogram route = %+v, want GET /s/{storeId}", m.dists)
+	}
+}
+
+func captureStdoutDuring(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = orig }()
+	fn()
+	_ = w.Close()
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
+	return buf.String()
+}
+
+func TestAttachMetricsConsoleFiltersFrameworkHTTPMetrics(t *testing.T) {
+	t.Setenv("TAKO_DEV_METRICS", "")
+	ml := local.NewMetricsLog()
+	attachMetricsConsole(ml)
+	out := captureStdoutDuring(t, func() {
+		ml.Add(context.Background(), RequestsMetric, map[string]string{"route": "GET /s/{storeId}", "status": "2xx"}, 1)
+		ml.Observe(context.Background(), LatencyMetric, map[string]string{"route": "GET /s/{storeId}"}, 4)
+		ml.Add(context.Background(), "pod-incidents", nil, 1)
+	})
+	if strings.Contains(out, RequestsMetric) || strings.Contains(out, LatencyMetric) {
+		t.Fatalf("expected HTTP framework metrics suppressed by default, got:\n%s", out)
+	}
+	if !strings.Contains(out, "📈 pod-incidents +1 (total 1)") {
+		t.Fatalf("expected custom app metric in output, got:\n%s", out)
+	}
+
+	t.Setenv("TAKO_DEV_METRICS", "1")
+	ml2 := local.NewMetricsLog()
+	attachMetricsConsole(ml2)
+	outVerbose := captureStdoutDuring(t, func() {
+		ml2.Add(context.Background(), RequestsMetric, map[string]string{"route": "GET /s/{storeId}", "status": "2xx"}, 1)
+		ml2.Observe(context.Background(), LatencyMetric, map[string]string{"route": "GET /s/{storeId}"}, 4)
+	})
+	if !strings.Contains(outVerbose, "📈 requests{route=GET /s/{storeId}, status=2xx}") || !strings.Contains(outVerbose, "📈 request_ms{route=GET /s/{storeId}}") {
+		t.Fatalf("expected HTTP metrics printed when TAKO_DEV_METRICS=1, got:\n%s", outVerbose)
 	}
 }

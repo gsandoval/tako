@@ -31,12 +31,12 @@ fn upload_photo(ctx: tako.Ctx, req: UploadReq) -> Photo! {
         title:    req.title,
         bytes:    1024,
     }
-    try Photos.put(ctx, p)
+    Photos.put(ctx, p)
     Uploads.inc(ctx, 1)
     return p
 }
 
 fn get_photo(ctx: tako.Ctx, req: PhotoReq) -> Photo! {
-    p := try Photos.get(ctx, req.id)
+    p := Photos.get(ctx, req.id)
     return p
 }

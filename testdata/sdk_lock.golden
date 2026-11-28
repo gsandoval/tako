@@ -1,3 +1,9 @@
+    func (*AIHandle).Embed(ctx Ctx, text string) ([]float32, error)
+    func (*AIHandle).Name() string
+    func (*AIHandle).Prompt(ctx Ctx, prompt string, media ...Blob) (string, error)
+    func (*AIHandle).Transcribe(ctx Ctx, audio Blob) (string, error)
+    func (*AIHandle).Translate(ctx Ctx, text string, targetLang string) (string, error)
+    func (*AIModelGenerate[T]).Generate(ctx Ctx, prompt string, media ...Blob) (T, error)
     func (*AuditHandle[E]).Name() string
     func (*AuditHandle[E]).Record(ctx Ctx, event E)
     func (*AuthHandle).IsInviteOnly(ctx Ctx) bool
@@ -82,6 +88,7 @@
     func (*RequestsHandle).Status(class string) *RequestsHandle
     func (*SecretHandle).Value() string
     func (*ServiceHandle).Domain() string
+    func (*ServiceHandle).Domains() []string
     func (*SiteHandle).Fragment(ctx Ctx, template string, data any) (HTML, error)
     func (*SiteHandle).Markdown(ctx Ctx, src string) (HTML, error)
     func (*SiteHandle).PrepareTemplates(ctx Ctx, fsys io/fs.FS) (*TemplateSet, error)
@@ -102,6 +109,7 @@
     func (*TestApp).SetFlag(flag any, value any)
     func (*TestApp).SetSecret(name string, value string)
     func (*TestApp).SignIn(name string, roles ...RoleHandle) User
+    func (*TestApp).WithHost(host string, as ...User) Ctx
     func (*TopicHandle[T]).Publish(ctx Ctx, event T) error
     func (*UserQuery).Limit(n int) *UserQuery
     func (*UserQuery).Page(cursor string) (UsersPage, error)
@@ -118,6 +126,7 @@
     func (Ctx).IsHTMX() bool
     func (Ctx).Log() *log/slog.Logger
     func (Ctx).MaybeUser() (User, bool)
+    func (Ctx).Request() Request
     func (Ctx).Task() (index int, count int)
     func (Ctx).User() User
     func (Endpoint[Req, Res]).Call(ctx Ctx, req Req) (Res, error)
@@ -134,6 +143,8 @@
     func (context.Context).Done() <-chan struct{}
     func (context.Context).Err() error
     func (context.Context).Value(key any) any
+const AIFast AIProfile
+const AIPro AIProfile
 const DocsFull DocsLevel
 const DocsInternal DocsLevel
 const DocsPublic DocsLevel
@@ -145,6 +156,8 @@ const ProfileLatency Profile
 const ToggleInherit Toggle
 const ToggleOff Toggle
 const ToggleOn Toggle
+func AI(name string, cfg ...AIConfig) *AIHandle
+func AIGenerate[T any](ai *AIHandle, system ...string) *AIModelGenerate[T]
 func API[Req, Res any](route string, fn func(Ctx, Req) (Res, error), cfg ...Route) Endpoint[Req, Res]
 func Alert(when Condition, notify *ChannelHandle, also ...*ChannelHandle) AlertHandle
 func AlertEmail(address string) *ChannelHandle
@@ -207,15 +220,20 @@ func Site(dir string, cfg ...SiteConfig) *SiteHandle
 func StatusPage(fn func(Ctx, Status) (HTML, error)) StatusHandle
 func Subscribe[T any](source EventSource[T], fn func(Ctx, T) error, cfg ...Compute) Handler
 func Topic[T any](name string, cfg ...Delivery) *TopicHandle[T]
+func Webhook(route string, fn func(Ctx, WebhookReq) error, cfg ...Route) Endpoint[WebhookReq, struct{}]
 func WhenAbove(m Metric, threshold float64, w Window) Condition
 func WhenAbsent(m Metric, w Window) Condition
 func WhenAtLeast(m Metric, n float64, w Window) Condition
 func WhenBelow(m Metric, threshold float64, w Window) Condition
 func Worker[T any](queue *QueueHandle[T], fn func(Ctx, T) error, cfg ...Compute) Handler
+type AIConfig struct{Profile AIProfile; Model string; System string}
+type AIHandle struct{}
+type AIModelGenerate[T any] struct{}
+type AIProfile string
 type AlertHandle struct{}
 type AuditHandle[E any] struct{}
 type AuditRecord struct{Stream string; ActorID string; ActorEmail string; CallerIP string; CallerAgent string; DeviceID string; TraceID string; Event encoding/json.RawMessage; RecordedAt time.Time}
-type AuthConfig struct{Google bool; Password bool; FirstAdmin RoleHandle; FirstAdminEmail string; DefaultRole RoleHandle; InviteOnly bool}
+type AuthConfig struct{Google bool; Password bool; FirstAdmin RoleHandle; FirstAdminEmail string; DefaultRole RoleHandle; InviteOnly bool; OAuth bool}
 type AuthEvent struct{}
 type AuthHandle struct{Registered AuthEvent; FirstSignIn AuthEvent}
 type Blob struct{Reader io.Reader; ContentType string; Size int64; ETag string; Filename string}
@@ -231,7 +249,7 @@ type Condition struct{}
 type Consumer interface{consumerRef() metricRef}
 type CounterHandle struct{}
 type CronConfig struct{Singleflight bool; Timezone string; Deadline time.Duration; Profile Profile; Footprint Footprint}
-type Ctx interface{Client() Client; IsHTMX() bool; Log() *log/slog.Logger; MaybeUser() (User, bool); Task() (index int, count int); User() User; context.Context}
+type Ctx interface{Client() Client; IsHTMX() bool; Log() *log/slog.Logger; MaybeUser() (User, bool); Request() Request; Task() (index int, count int); User() User; context.Context}
 type Delivery struct{MaxAttempts int; MinBackoff time.Duration; MaxBackoff time.Duration; RateLimit int}
 type DiskConfig struct{ReadOnly bool; Ephemeral bool; SizeLimit string}
 type DiskHandle struct{}
@@ -265,13 +283,14 @@ type PutPolicy struct{MaxSize int64; ContentType string}
 type QueueHandle[T any] struct{}
 type QueueWatch struct{DeadLetters bool; For time.Duration}
 type RateLimit struct{Requests int; Window time.Duration}
+type Request struct{Host string}
 type RequestMsHandle struct{}
 type RequestsHandle struct{}
 type RoleHandle struct{}
 type Route struct{SignIn bool; Allow *PolicyHandle; Private bool; MaxAge time.Duration; Idempotent bool; RateLimit RateLimit; Tool string}
 type RunnerConfig struct{Parallel int; Attempts int; Timeout time.Duration; Profile Profile; Footprint Footprint}
 type SecretHandle struct{}
-type ServiceConfig struct{Domain string; Profile Profile; Footprint Footprint; Traffic Traffic}
+type ServiceConfig struct{Domain string; Domains []string; Profile Profile; Footprint Footprint; Traffic Traffic}
 type ServiceHandle struct{}
 type SignedUpload struct{URL string; Headers map[string]string}
 type SingletonConfig struct{Timeout time.Duration; Footprint Footprint}
@@ -290,4 +309,5 @@ type User struct{ID string; Email string; Name string; Provider string; Roles []
 type UserQuery struct{}
 type UsersHandle struct{}
 type UsersPage struct{Users []User; Next string}
+type WebhookReq struct{Body []byte; Headers net/http.Header; Params map[string]string; Query net/url.Values}
 type Window struct{For time.Duration; Every time.Duration}

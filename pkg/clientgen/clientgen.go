@@ -105,12 +105,14 @@ type iface struct {
 }
 
 type generator struct {
-	tg          *analyzer.TypedGraph
-	errs        analyzer.ErrorList
-	methodOwner map[string]string // method name → declaring handler var
-	ifaces      []iface
-	ifaceByName map[string]*types.TypeName
-	ifaceDone   map[*types.TypeName]string // emitted shape: "full" or "body"
+	tg               *analyzer.TypedGraph
+	errs             analyzer.ErrorList
+	methodOwner      map[string]string // method name → declaring handler var
+	ifaces           []iface
+	ifaceByName      map[string]*types.TypeName
+	ifaceDone        map[*types.TypeName]string // emitted shape: "full" or "body"
+	cfireIfaceByName map[string]string          // TS name → "pkg.Name"
+	cfireIfaceDone   map[string]string          // "pkg.Name" → emitted shape
 }
 
 func (g *generator) fail(pos token.Pos, format string, args ...any) {
@@ -135,6 +137,9 @@ func (g *generator) relPos(pos token.Pos) string {
 func (g *generator) method(h analyzer.Handler) (method, bool) {
 	fn := g.tg.Funcs[h.Var]
 	if fn == nil {
+		if g.tg.Funcs == nil && len(g.tg.CfireTypes) > 0 {
+			return g.cfireMethod(h)
+		}
 		return method{}, false
 	}
 	sig := fn.Type().(*types.Signature)
@@ -452,16 +457,218 @@ export function createClient(opts: ClientOptions = {}) {
 	return []byte(b.String())
 }
 
-// scalarTS maps a Binding's scalar Go type name.
+// scalarTS maps a Binding's scalar Go/cfire type name.
 func scalarTS(goType string) string {
 	switch goType {
-	case "string":
+	case "string", "str":
 		return "string"
 	case "bool":
 		return "boolean"
 	default:
 		return "number"
 	}
+}
+
+func (g *generator) cfireMethod(h analyzer.Handler) (method, bool) {
+	name := lowerCamel(h.Var[strings.LastIndex(h.Var, ".")+1:])
+	if prior, taken := g.methodOwner[name]; taken {
+		g.errs = append(g.errs, &analyzer.Error{
+			Pos:  g.posOfHandler(h),
+			Msg:  fmt.Sprintf("client method %s already generated from %s — endpoint vars must map to distinct method names", name, prior),
+			Rule: "client-name",
+		})
+		return method{}, false
+	}
+	g.methodOwner[name] = h.Var
+
+	m := method{name: name, httpVerb: routeMethod(h.Route)}
+	m.doc = fmt.Sprintf("%s — %s", h.Var, h.Route)
+	if h.RequiresAuth {
+		m.doc += " (sign-in required: 401 ApiError without a session)"
+	}
+
+	bindingsByParam := map[string]analyzer.Binding{}
+	for _, b := range h.Bindings {
+		if b.Kind == "path" {
+			bindingsByParam[b.Name] = b
+		}
+	}
+	m.pathExpr = "`" + routePath(h.Route)
+	for _, param := range routeParams(h.Route) {
+		b := bindingsByParam[param]
+		arg := argName(param)
+		m.args = append(m.args, arg+": "+scalarTS(b.Type))
+		expr := "${encodeURIComponent(String(" + arg + "))}"
+		if strings.HasSuffix(param, "...") {
+			expr = "${String(" + arg + ")}"
+		}
+		m.pathExpr = strings.Replace(m.pathExpr, "{"+param+"}", expr, 1)
+	}
+	m.pathExpr += "`"
+
+	if h.HasBody && h.ReqRef != "" {
+		bodyTS := g.cfireType(h.ReqRef, h.Package, h.Pos, "body")
+		m.args = append(m.args, "req: "+bodyTS)
+		m.bodyArg = "req"
+	}
+
+	var queryFields, queryPairs []string
+	for _, b := range h.Bindings {
+		if b.Kind != "query" {
+			continue
+		}
+		key := argName(b.Name)
+		queryFields = append(queryFields, key+"?: "+scalarTS(b.Type))
+		queryPairs = append(queryPairs, quoteKey(b.Name)+": query?."+key)
+	}
+	if len(queryFields) > 0 {
+		m.args = append(m.args, "query?: { "+strings.Join(queryFields, "; ")+" }")
+		m.queryLit = "{ " + strings.Join(queryPairs, ", ") + " }"
+	}
+
+	if h.ResBlob {
+		m.resBlob = true
+		m.retType = "Response"
+		return m, len(g.errs) == 0
+	}
+	if h.ResRef == "" || h.ResRef == "void" {
+		m.retType = "void"
+	} else {
+		m.retType = g.cfireType(h.ResRef, h.Package, h.Pos, "full")
+	}
+	return m, true
+}
+
+func (g *generator) cfireType(raw, defaultPkg, pos, shape string) string {
+	t := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), "!"))
+	if t == "" || t == "void" {
+		return "void"
+	}
+	if strings.HasSuffix(t, "?") {
+		elem := g.cfireType(strings.TrimSuffix(t, "?"), defaultPkg, pos, shape)
+		return elem + " | null"
+	}
+	if strings.HasPrefix(t, "[]") {
+		inner := strings.TrimSpace(t[2:])
+		if inner == "u8" || inner == "byte" {
+			return "string"
+		}
+		elem := g.cfireType(inner, defaultPkg, pos, shape)
+		if strings.ContainsAny(elem, "|") {
+			elem = "(" + elem + ")"
+		}
+		return elem + "[]"
+	}
+	if strings.HasPrefix(t, "map[") {
+		if idx := strings.IndexByte(t, ']'); idx > 4 {
+			k := strings.TrimSpace(t[4:idx])
+			v := strings.TrimSpace(t[idx+1:])
+			if k != "str" && k != "string" {
+				g.errs = append(g.errs, &analyzer.Error{
+					Pos:  pos,
+					Msg:  fmt.Sprintf("map key %s cannot ride JSON — client types need map[str]T", k),
+					Rule: "client-type",
+				})
+				return "unknown"
+			}
+			return "Record<string, " + g.cfireType(v, defaultPkg, pos, shape) + ">"
+		}
+	}
+	switch t {
+	case "str", "string":
+		return "string"
+	case "bool":
+		return "boolean"
+	case "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "int", "int64", "float64", "usize", "isize":
+		return "number"
+	case "any", "unknown":
+		return "unknown"
+	}
+	if cs, ok := g.lookupCfireStruct(t, defaultPkg); ok {
+		return g.collectCfire(cs, pos, shape)
+	}
+	return "unknown"
+}
+
+func (g *generator) lookupCfireStruct(name, defaultPkg string) (analyzer.CfireStruct, bool) {
+	if cs, ok := g.tg.CfireTypes[name]; ok {
+		return cs, true
+	}
+	if !strings.Contains(name, ".") && defaultPkg != "" {
+		if cs, ok := g.tg.CfireTypes[defaultPkg+"."+name]; ok {
+			return cs, true
+		}
+	}
+	if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
+		bare := name[dot+1:]
+		if cs, ok := g.tg.CfireTypes[bare]; ok {
+			return cs, true
+		}
+	}
+	return analyzer.CfireStruct{}, false
+}
+
+func (g *generator) collectCfire(cs analyzer.CfireStruct, pos, shape string) string {
+	if g.cfireIfaceByName == nil {
+		g.cfireIfaceByName = map[string]string{}
+	}
+	if g.cfireIfaceDone == nil {
+		g.cfireIfaceDone = map[string]string{}
+	}
+	key := cs.Package + "." + cs.Name
+	if prior, ok := g.cfireIfaceByName[cs.Name]; ok && prior != key {
+		g.errs = append(g.errs, &analyzer.Error{
+			Pos:  pos,
+			Msg:  fmt.Sprintf("client type %s is also declared in %s — client type names must be unique across the app", cs.Name, prior),
+			Rule: "client-type",
+		})
+		return cs.Name
+	}
+	if done, ok := g.cfireIfaceDone[key]; ok {
+		if done != shape && cfireShapesDiffer(cs) {
+			g.errs = append(g.errs, &analyzer.Error{
+				Pos:  pos,
+				Msg:  fmt.Sprintf("%s binds path/query fields and also appears in a response — split the request type from the response type", cs.Name),
+				Rule: "client-type",
+			})
+		}
+		return cs.Name
+	}
+	g.cfireIfaceByName[cs.Name] = key
+	g.cfireIfaceDone[key] = shape
+
+	var lines []string
+	for _, f := range cs.Fields {
+		tag := parseTag(f.Tag)
+		if shape == "body" && (tag.has("path") || tag.has("query") || tag.has("form") || tag.has("header")) {
+			continue
+		}
+		name, opts := tag.json(f.Name)
+		if name == "-" {
+			continue
+		}
+		opt := ""
+		if strings.Contains(opts, "omitempty") {
+			opt = "?"
+		}
+		lines = append(lines, fmt.Sprintf("  %s%s: %s;", quoteKey(name), opt, g.cfireType(f.Type, cs.Package, pos, "full")))
+	}
+	doc := key
+	if shape == "body" {
+		doc += " (request body — path/query fields are method parameters)"
+	}
+	g.ifaces = append(g.ifaces, iface{name: cs.Name, fields: lines, doc: doc})
+	return cs.Name
+}
+
+func cfireShapesDiffer(cs analyzer.CfireStruct) bool {
+	for _, f := range cs.Fields {
+		tag := parseTag(f.Tag)
+		if tag.has("path") || tag.has("query") || tag.has("form") || tag.has("header") {
+			return true
+		}
+	}
+	return false
 }
 
 // routeMethod and routePath split a net/http "METHOD /path" pattern.

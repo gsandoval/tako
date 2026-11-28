@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 )
 
 // preflightAPIs are the services every deploy touches.
@@ -84,6 +86,9 @@ type Needs struct {
 	// DNSProject is set when --dns-project or TAKO_DNS_PROJECT asks
 	// tako to reconcile custom-domain records in Cloud DNS.
 	DNSProject string
+	// VertexAI is set when the app declares any tako.AI resource:
+	// the runtime calls Vertex AI publisher models via aiplatform.googleapis.com.
+	VertexAI bool
 }
 
 // Requirements is what THIS graph needs on a project: the APIs to
@@ -135,6 +140,9 @@ func Requirements(needs Needs) ([]string, []Perm) {
 	}
 	if len(needs.AuthProviders) > 0 {
 		apis = append(apis, identityHost)
+	}
+	if needs.VertexAI {
+		apis = append(apis, aiplatformHost)
 	}
 	return apis, perms
 }
@@ -475,7 +483,105 @@ func (c *Client) EnsureAuthClient(ctx context.Context, hosts, providers []string
 	if sub == "" {
 		sub = c.Project
 	}
+	if mutate && c.Base == "" && slices.Contains(providers, "google") {
+		allDomains := append([]string{}, current...)
+		allDomains = append(allDomains, missing...)
+		c.ensureFirebaseGoogleRedirectURIs(ctx, allDomains, sub+".firebaseapp.com", say)
+	}
 	return AuthClient{APIKey: config.Client.APIKey, AuthDomain: sub + ".firebaseapp.com"}, nil
+}
+
+// ensureFirebaseGoogleRedirectURIs registers https://<host>/__/auth/handler
+// on the project's Google OAuth 2.0 Web Client via the Firebase Management
+// API (firebase:provisionFirebaseApp) so same-origin /__/auth/handler
+// reverse-proxying works on custom domains and Cloud Run URLs without
+// triggering redirect_uri_mismatch ("This app's request is invalid").
+func (c *Client) ensureFirebaseGoogleRedirectURIs(ctx context.Context, domains []string, defaultAuthDomain string, say func(format string, args ...any)) {
+	var appsResp struct {
+		Apps []struct {
+			AppID       string `json:"appId"`
+			DisplayName string `json:"displayName"`
+		} `json:"apps"`
+	}
+	_ = c.doIdentity(ctx, http.MethodGet, c.url(firebaseHost, "/v1beta1/projects/%s/webApps", c.Project), nil, &appsResp)
+	appID := ""
+	for _, a := range appsResp.Apps {
+		if a.DisplayName == "Default Web App" {
+			appID = a.AppID
+			break
+		}
+	}
+	if appID == "" && len(appsResp.Apps) > 0 {
+		appID = appsResp.Apps[0].AppID
+	}
+	if appID == "" {
+		var createOp struct {
+			Name string `json:"name"`
+		}
+		if err := c.doIdentity(ctx, http.MethodPost, c.url(firebaseHost, "/v1beta1/projects/%s/webApps", c.Project), map[string]any{"displayName": "Default Web App"}, &createOp); err == nil && createOp.Name != "" {
+			for range 15 {
+				time.Sleep(time.Second)
+				var op struct {
+					Done     bool `json:"done"`
+					Response struct {
+						AppID string `json:"appId"`
+					} `json:"response"`
+				}
+				if err := c.doIdentity(ctx, http.MethodGet, c.url(firebaseHost, "/v1beta1/%s", createOp.Name), nil, &op); err == nil && op.Done {
+					appID = op.Response.AppID
+					break
+				}
+			}
+		}
+	}
+	if appID == "" {
+		return
+	}
+	seenURI := map[string]bool{}
+	var redirectURIs []string
+	addURI := func(host string) {
+		host = strings.TrimSpace(host)
+		if host == "" || host == "localhost" || strings.HasPrefix(host, "127.") {
+			return
+		}
+		u := "https://" + host + "/__/auth/handler"
+		if !seenURI[u] {
+			seenURI[u] = true
+			redirectURIs = append(redirectURIs, u)
+		}
+	}
+	addURI(defaultAuthDomain)
+	for _, d := range domains {
+		addURI(d)
+	}
+	if len(redirectURIs) == 0 {
+		return
+	}
+	payload := map[string]any{
+		"appNamespace": appID,
+		"parent":       "projects/" + c.Project,
+		"webInput":     map[string]any{},
+		"firebaseAuthInput": map[string]any{
+			"googleSigninProviderMode": "PROVIDER_ENABLED",
+			"googleSigninProviderConfig": map[string]any{
+				"oauthRedirectUris": redirectURIs,
+			},
+		},
+	}
+	var provOp struct {
+		Name string `json:"name"`
+	}
+	if err := c.doIdentity(ctx, http.MethodPost, c.url(firebaseHost, "/v1alpha/firebase:provisionFirebaseApp"), payload, &provOp); err == nil && provOp.Name != "" {
+		for range 20 {
+			time.Sleep(time.Second)
+			var op struct {
+				Done bool `json:"done"`
+			}
+			if err := c.doIdentity(ctx, http.MethodGet, c.url(firebaseHost, "/v1beta1/%s", provOp.Name), nil, &op); err == nil && op.Done {
+				break
+			}
+		}
+	}
 }
 
 // RemoveAuthorizedDomains unregisters hosts from sign-in — destroy's

@@ -97,7 +97,11 @@ func Reserved(framework, app http.Handler) http.Handler {
 		// it — the dev loop read the 404 as a stranger's server and
 		// killed its own healthy child. It lives in Serve now, which
 		// every service calls.
-		if answerDevReady(w, r) || answerDevUsers(w, r) {
+		if answerDevReady(w, r) {
+			return
+		}
+		if answerDevUsers(w, r) {
+			RefineRoute(r, "GET /_tako/dev/users")
 			return
 		}
 		if answerFirebaseAuthProxy(w, r) {
@@ -110,6 +114,7 @@ func Reserved(framework, app http.Handler) http.Handler {
 		if routes.IsOAuthWellKnown(r.URL.Path) {
 			if mux, ok := framework.(*http.ServeMux); ok {
 				if h, pat := mux.Handler(r); pat != "" {
+					RefineRoute(r, pat)
 					h.ServeHTTP(w, r)
 					return
 				}

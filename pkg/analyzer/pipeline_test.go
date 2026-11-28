@@ -7,7 +7,7 @@ import (
 )
 
 func TestRegistryCompleteness(t *testing.T) {
-	wantHandlers := []string{"API", "Page", "Worker", "Subscribe", "Cron", "Runner", "Singleton"}
+	wantHandlers := []string{"API", "Page", "Webhook", "Worker", "Subscribe", "Cron", "Runner", "Singleton"}
 	for _, ctor := range wantHandlers {
 		spec, ok := Registry[ctor]
 		if !ok {

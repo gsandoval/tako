@@ -69,6 +69,20 @@ func Analyze(cfg Config) (*AppGraph, error) {
 	return tg.Graph, nil
 }
 
+// CfireField describes a field on a parsed cfire struct type.
+type CfireField struct {
+	Name string
+	Type string
+	Tag  string
+}
+
+// CfireStruct describes a parsed cfire struct definition.
+type CfireStruct struct {
+	Package string
+	Name    string
+	Fields  []CfireField
+}
+
 // TypedGraph is Analyze's output plus the go/types view that generators
 // beyond codegen need: clientgen walks handler Req/Res type TREES, which
 // the JSON-shaped AppGraph deliberately does not carry.
@@ -78,6 +92,9 @@ type TypedGraph struct {
 	// Funcs maps a handler's Var to its root function; the signature
 	// yields the Req (param 1) and Res (result 0) types.
 	Funcs map[string]*types.Func
+	// CfireTypes holds struct definitions parsed by `cfire outline --json`
+	// when analyzing a cfire project (keyed by "pkg.Name" and unique/root "Name").
+	CfireTypes map[string]CfireStruct
 	// Fset renders positions of objects reached through Funcs.
 	Fset *token.FileSet
 	// Dir is the analyzed module directory (positions render relative

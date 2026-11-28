@@ -55,7 +55,7 @@ fn slow_handler(ctx: tako.Ctx, req: SlowReq) -> str! {
 }
 
 fn flood_handler(ctx: tako.Ctx, req: FloodReq) -> str! {
-    try Work.publish(ctx, Task{fail: req.fail, hold_ms: 0, burn_ms: 0})
+    Work.publish(ctx, Task{fail: req.fail, hold_ms: 0, burn_ms: 0})
     return "queued"
 }
 

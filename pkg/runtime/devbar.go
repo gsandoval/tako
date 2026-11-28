@@ -27,6 +27,7 @@ func WithDevBar(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == devFlagsRoute && r.Method == http.MethodPost {
+			RefineRoute(r, "POST "+devFlagsRoute)
 			handleDevFlags(w, r)
 			return
 		}
@@ -34,9 +35,12 @@ func WithDevBar(next http.Handler) http.Handler {
 		// one: the decision is made INSIDE the handler and read out
 		// here, after it has returned.
 		frag := &fragmentFlag{}
-		r = r.WithContext(context.WithValue(r.Context(), fragmentKey{}, frag))
-		bw := &barWriter{ResponseWriter: w, req: r, fragment: frag}
-		next.ServeHTTP(bw, r)
+		r2 := r.WithContext(context.WithValue(r.Context(), fragmentKey{}, frag))
+		bw := &barWriter{ResponseWriter: w, req: r2, fragment: frag}
+		next.ServeHTTP(bw, r2)
+		if r.Pattern == "" && r2.Pattern != "" {
+			r.Pattern = r2.Pattern
+		}
 		bw.flush()
 	})
 }

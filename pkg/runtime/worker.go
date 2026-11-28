@@ -99,9 +99,15 @@ func attachChaosConsole(d *local.QueueDispatcher) {
 }
 
 // attachMetricsConsole renders recordings as 📈 lines: metrics are logs
-// locally, but the dev console keeps the running totals visible.
+// locally, but the dev console keeps the running totals visible. Built-in
+// HTTP framework metrics (requests, request_ms) are suppressed by default
+// since logRequest already prints every HTTP call; opt in with TAKO_DEV_METRICS=1.
 func attachMetricsConsole(m *local.MetricsLog) {
+	showHTTP := os.Getenv("TAKO_DEV_METRICS") == "1"
 	m.OnMetricWithLabels(func(kind, name string, labels map[string]string, value float64, total int64) {
+		if !showHTTP && (name == RequestsMetric || name == LatencyMetric) {
+			return
+		}
 		lbl := local.FormatMetricLabels(labels)
 		switch kind {
 		case "counter":

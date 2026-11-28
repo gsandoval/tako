@@ -10,6 +10,8 @@ package runtime
 // may legally contain a quote or an angle bracket.
 
 import (
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -109,6 +111,14 @@ func TestTakosOwnSignInPagesEnforceAScriptPolicy(t *testing.T) {
 	if !strings.Contains(w2.Body.String(), "<script nonce=") {
 		t.Error("the page's inline script has no nonce — the policy would block tako's own sign-in")
 	}
+	// It must use the same-origin activeAuthDomain (location.host) and proactively
+	// initialize _popupRedirectResolver on page load.
+	if !strings.Contains(w2.Body.String(), `firebase.initializeApp({apiKey: apiKey, authDomain: activeAuthDomain, projectId: projectId})`) {
+		t.Error("cloud sign-in page must initialize Firebase with same-origin activeAuthDomain")
+	}
+	if !strings.Contains(w2.Body.String(), `_popupRedirectResolver._initialize`) {
+		t.Error("cloud sign-in page must proactively initialize _popupRedirectResolver on page load")
+	}
 }
 
 // The dev page is pure HTML — no script at all — so its policy is the
@@ -119,6 +129,46 @@ func TestTheDevSignInPageForbidsScriptEntirely(t *testing.T) {
 	SignInPage("email").ServeHTTP(w, httptest.NewRequest("GET", "/_tako/signin", nil))
 	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'none'") {
 		t.Errorf("the dev sign-in page runs no script; its CSP should say so, got %q", csp)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestFirebaseAuthProxyServesSameOriginAuthHandler(t *testing.T) {
+	origTransport := firebaseAuthProxyTransport
+	firebaseAuthProxyTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		hdr.Set("X-Frame-Options", "SAMEORIGIN")
+		hdr.Set("Content-Type", "text/html; charset=utf-8")
+		body := "proxied:" + r.Host + r.URL.Path + "?" + r.URL.RawQuery
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     hdr,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+	defer func() { firebaseAuthProxyTransport = origTransport }()
+
+	t.Setenv("TAKO_BACKEND", "gcp")
+	t.Setenv("TAKO_AUTH_DOMAIN", "tako-shortwave.firebaseapp.com")
+
+	h := Reserved(http.NotFoundHandler(), http.NotFoundHandler())
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/__/auth/handler?apiKey=test-key&authType=signInViaPopup", nil)
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /__/auth/handler status = %d, want 200", w.Code)
+	}
+	if w.Header().Get("X-Frame-Options") != "" {
+		t.Fatalf("expected X-Frame-Options to be stripped for same-origin /__/auth/iframe, got %q", w.Header().Get("X-Frame-Options"))
+	}
+	if !strings.Contains(w.Body.String(), "proxied:tako-shortwave.firebaseapp.com/__/auth/handler?apiKey=test-key&authType=signInViaPopup") {
+		t.Fatalf("unexpected proxy body: %q", w.Body.String())
 	}
 }
 

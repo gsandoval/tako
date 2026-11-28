@@ -509,7 +509,23 @@ const signInCloudPage = `<!doctype html>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
 <script nonce="%s">
-firebase.initializeApp({apiKey: %q, authDomain: %q, projectId: %q});
+const apiKey = %q;
+const configuredAuthDomain = %q;
+const projectId = %q;
+const activeAuthDomain = (typeof location !== "undefined" && location.host) ? location.host : configuredAuthDomain;
+firebase.initializeApp({apiKey: apiKey, authDomain: activeAuthDomain, projectId: projectId});
+// Proactively initialize the popup/redirect resolver (apis.google.com/js/api.js
+// + gapi.iframes + /__/auth/iframe) on page load. Without this, desktop browsers
+// defer _initialize() until the user clicks "Continue with Google", which adds
+// 1-2s of cross-origin script/iframe network loads before window.open(),
+// expiring transient user activation and causing the browser to block the popup.
+try {
+  const authInstance = firebase.auth();
+  const delegate = authInstance && (authInstance._delegate || authInstance);
+  if (delegate && delegate._popupRedirectResolver && typeof delegate._popupRedirectResolver._initialize === "function") {
+    delegate._popupRedirectResolver._initialize(delegate).catch(() => {});
+  }
+} catch (_) {}
 const next = %s;
 const err = document.getElementById("err");
 const g = document.getElementById("g");
@@ -540,7 +556,7 @@ function friendlyError(ex) {
     case "auth/cancelled-popup-request":
       return "Google sign-in window was closed before completing.";
     case "auth/popup-blocked":
-      return "Popup was blocked by the browser. Redirecting to Google sign-in…";
+      return "Popup was blocked by the browser. Please allow popups for this site and click Continue with Google again.";
     case "auth/too-many-requests":
       return "Too many attempts. Please wait a moment and try again.";
     case "auth/network-request-failed":
@@ -600,7 +616,7 @@ if (g) g.onclick = () => {
     .then(establish)
     .catch(ex => {
       if (ex && ex.code === "auth/popup-blocked") {
-        err.textContent = friendlyError(ex);
+        err.textContent = "Redirecting to Google sign-in…";
         firebase.auth().signInWithRedirect(provider);
         return;
       }

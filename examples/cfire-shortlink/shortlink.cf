@@ -43,22 +43,23 @@ fn create_link(ctx: tako.Ctx, req: CreateLinkReq) -> Link! {
         clicks:     0,
         created_at: ctx.now_unix(),
     }
-    try Links.put(ctx, link)
-    try HotUrls.set(ctx, link.code, link.url, 300)
-    try Clicks.publish(ctx, ClickEvent{code: link.code, ts_unix: link.created_at})
+    Links.put(ctx, link)
+    HotUrls.set(ctx, link.code, link.url, 300)
+    Clicks.publish(ctx, ClickEvent{code: link.code, ts_unix: link.created_at})
     return link
 }
 
 fn get_link(ctx: tako.Ctx, req: GetLinkReq) -> Link! {
-    link := try Links.get(ctx, req.code)
+    link := Links.get(ctx, req.code)
     return link
 }
 
 fn process_click(ctx: tako.Ctx, ev: ClickEvent) -> void! {
     try Links.tx(ctx, |tx| {
         mut link := try tx.get(ev.code)
+        assert(link != none)
         link.clicks += 1
-        try tx.put(link)
+        tx.put(link)
         return
     })
 }

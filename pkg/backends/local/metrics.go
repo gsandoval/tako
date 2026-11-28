@@ -76,7 +76,11 @@ func (m *MetricsLog) Add(ctx context.Context, name string, labels map[string]str
 	if len(labels) > 0 {
 		args = append(args, "labels", labels)
 	}
-	slog.InfoContext(ctx, "metric", args...)
+	if fn == nil && fnLabels == nil {
+		slog.InfoContext(ctx, "metric", args...)
+	} else {
+		slog.DebugContext(ctx, "metric", args...)
+	}
 	if fn != nil {
 		fn("counter", name, float64(delta), total)
 	}
@@ -96,7 +100,11 @@ func (m *MetricsLog) Observe(ctx context.Context, name string, labels map[string
 	if len(labels) > 0 {
 		args = append(args, "labels", labels)
 	}
-	slog.InfoContext(ctx, "metric", args...)
+	if fn == nil && fnLabels == nil {
+		slog.InfoContext(ctx, "metric", args...)
+	} else {
+		slog.DebugContext(ctx, "metric", args...)
+	}
 	if fn != nil {
 		fn("histogram", name, value, count)
 	}

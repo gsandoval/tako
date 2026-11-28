@@ -77,17 +77,17 @@ fn list_products(ctx: tako.Ctx, req: EmptyReq) -> []Product! {
 }
 
 fn get_product(ctx: tako.Ctx, req: GetProductReq) -> Product! {
-    return try Products.get(ctx, req.id)
+    return Products.get(ctx, req.id)
 }
 
 fn add_product(ctx: tako.Ctx, req: AddProductReq) -> Product! {
     p := Product{id: req.id, name: req.name, price_cents: req.price_cents}
-    try Products.put(ctx, p)
+    Products.put(ctx, p)
     return p
 }
 
 fn place_order(ctx: tako.Ctx, req: PlaceOrderReq) -> Order! {
-    prod := try Products.get(ctx, req.product_id)
+    prod := Products.get(ctx, req.product_id)
     ord := Order{
         id:          "ord_1",
         owner:       "customer_1",
@@ -99,7 +99,7 @@ fn place_order(ctx: tako.Ctx, req: PlaceOrderReq) -> Order! {
         invoice_no:  0,
         created:     ctx.now_unix(),
     }
-    try Orders.put(ctx, ord)
+    Orders.put(ctx, ord)
     return ord
 }
 
@@ -109,7 +109,7 @@ fn list_orders(ctx: tako.Ctx, req: EmptyReq) -> []Order! {
 
 fn start_settle(ctx: tako.Ctx, req: SettleParams) -> DailyReport! {
     rep := DailyReport{id: req.day, orders: 1, total_cents: 1000, settled_at: ctx.now_unix()}
-    try Reports.put(ctx, rep)
+    Reports.put(ctx, rep)
     return rep
 }
 

@@ -41,6 +41,8 @@ const (
 	firestoreHost  = "firestore.googleapis.com"
 	billingHost    = "cloudbilling.googleapis.com"
 	dnsHost        = "dns.googleapis.com"
+	aiplatformHost = "aiplatform.googleapis.com"
+	firebaseHost   = "firebase.googleapis.com"
 )
 
 // Client is one authenticated deploy target.

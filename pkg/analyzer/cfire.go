@@ -154,6 +154,7 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 	// Index all types and functions across all files
 	typesByName := make(map[string]cfireOutlineType)
 	funcsByName := make(map[string]cfireOutlineFunc)
+	cfireTypes := make(map[string]CfireStruct)
 
 	// Sort file paths for deterministic processing
 	var filePaths []string
@@ -162,10 +163,36 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 	}
 	sort.Strings(filePaths)
 
+	takoMarker := string(filepath.Separator) + ".tako" + string(filepath.Separator)
 	for _, p := range filePaths {
 		f := outline.Files[p]
+		isGenerated := strings.Contains(p, takoMarker) || strings.Contains(p, "/.tako/")
+		pkgName := f.Package
+		if pkgName == "" {
+			pkgName = "main"
+		}
 		for _, t := range f.Types {
 			typesByName[t.Name] = t
+			if !isGenerated && (t.Kind == "struct" || len(t.Fields) > 0) {
+				cs := CfireStruct{
+					Package: pkgName,
+					Name:    t.Name,
+					Fields:  make([]CfireField, 0, len(t.Fields)),
+				}
+				for _, fld := range t.Fields {
+					cs.Fields = append(cs.Fields, CfireField{
+						Name: fld.Name,
+						Type: fld.Type,
+						Tag:  fld.Tag,
+					})
+				}
+				cfireTypes[pkgName+"."+t.Name] = cs
+				if pkgName == graph.Module {
+					cfireTypes[t.Name] = cs
+				} else if _, exists := cfireTypes[t.Name]; !exists {
+					cfireTypes[t.Name] = cs
+				}
+			}
 		}
 		for _, fn := range f.Functions {
 			funcsByName[fn.Name] = fn
@@ -779,8 +806,9 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 	}
 
 	return &TypedGraph{
-		Graph: graph,
-		Dir:   cfg.Dir,
+		Graph:      graph,
+		Dir:        cfg.Dir,
+		CfireTypes: cfireTypes,
 	}, nil
 }
 

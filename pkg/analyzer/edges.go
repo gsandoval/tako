@@ -161,6 +161,16 @@ func deriveEdges(dir string, pkgs []*packages.Package, vars map[types.Object]res
 						return true
 					}
 				}
+				if innerCall, ok := sel.X.(*ast.CallExpr); ok && sdkConstructor(pkg, innerCall) == "AIGenerate" && len(innerCall.Args) > 0 {
+					if id, ok := innerCall.Args[0].(*ast.Ident); ok {
+						if r, ok := vars[pkg.TypesInfo.Uses[id]]; ok && r.kind == "ai" {
+							if v := verbOf(r.kind, sel.Sel.Name); v != "" {
+								refs[fn] = append(refs[fn], ref{r, v})
+							}
+							return true
+						}
+					}
+				}
 				if callee, ok := pkg.TypesInfo.Uses[sel.Sel].(*types.Func); ok {
 					if callee.Pkg() == pkg.Types {
 						calls[fn] = append(calls[fn], callee)

@@ -44,6 +44,6 @@ fn add_comment(ctx: tako.Ctx, req: AddCommentReq) -> Comment! {
         body:    req.body,
         created: ctx.now_unix(),
     }
-    try CommentsEntity.put(ctx, c)
+    CommentsEntity.put(ctx, c)
     return c
 }

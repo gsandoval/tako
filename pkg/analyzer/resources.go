@@ -471,3 +471,53 @@ func extractDocs(dir string, pkg *packages.Package, name *ast.Ident, call *ast.C
 		Pos:        relPos(dir, pkg.Fset, name.Pos()),
 	}
 }
+
+// extractAI validates one tako.AI declaration and its optional AIConfig.
+func extractAI(dir string, pkg *packages.Package, name *ast.Ident, call *ast.CallExpr, errs *ErrorList) *Resource {
+	if name.Name == "_" || len(call.Args) < 1 {
+		return nil
+	}
+	resName, err := constString(pkg, call.Args[0])
+	if err != nil {
+		*errs = append(*errs, &Error{
+			Pos: relPos(dir, pkg.Fset, call.Args[0].Pos()),
+			Msg: fmt.Sprintf("tako.AI name must be a string constant — names are read at analysis time, not run time; got %s",
+				describeExpr(call.Args[0])),
+			Rule: "const-name",
+		})
+		return nil
+	}
+	if !checkResourceName("ai", "tako.AI", resName, dir, pkg, call.Args[0], errs) {
+		return nil
+	}
+	cfg, ok := configFields(dir, pkg, call.Args[1:], "AIConfig", errs)
+	if !ok {
+		return nil
+	}
+	var cfgMap map[string]string
+	if _, hasProfile := fieldOf(cfg, "Profile"); hasProfile {
+		if pv, pok := stringField(dir, pkg, cfg, "Profile", "AIConfig", errs); pok && pv != "" {
+			if cfgMap == nil {
+				cfgMap = map[string]string{}
+			}
+			cfgMap["profile"] = pv
+		}
+	}
+	if _, hasModel := fieldOf(cfg, "Model"); hasModel {
+		if mv, mok := stringField(dir, pkg, cfg, "Model", "AIConfig", errs); mok && mv != "" {
+			if cfgMap == nil {
+				cfgMap = map[string]string{}
+			}
+			cfgMap["model"] = mv
+		}
+	}
+	return &Resource{
+		Kind:    "ai",
+		Name:    resName,
+		Var:     pkg.Name + "." + name.Name,
+		Package: pkg.PkgPath,
+		Config:  cfgMap,
+		Pos:     relPos(dir, pkg.Fset, name.Pos()),
+	}
+}
+

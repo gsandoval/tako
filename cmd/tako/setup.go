@@ -187,13 +187,17 @@ func setupRemainder(ctx context.Context, client *gcp.Client, t target, graph *an
 		if p != "google" {
 			continue
 		}
-		if ready, _ := client.GoogleProviderReady(ctx); ready {
-			continue
+		if !func() bool { ready, _ := client.GoogleProviderReady(ctx); return ready }() {
+			out = append(out, fmt.Sprintf("the Google sign-in provider: Google exposes no public API for\n"+
+				"      creating external OAuth clients, so this one is a console click\n"+
+				"      https://console.firebase.google.com/project/%s/authentication/providers\n"+
+				"      → Google → Enable (pick a support email) → Save", t.project))
 		}
-		out = append(out, fmt.Sprintf("the Google sign-in provider: Google exposes no public API for\n"+
-			"      creating external OAuth clients, so this one is a console click\n"+
-			"      https://console.firebase.google.com/project/%s/authentication/providers\n"+
-			"      → Google → Enable (pick a support email) → Save", t.project))
+		for _, d := range needs.Domains {
+			out = append(out, fmt.Sprintf("authorize https://%s/__/auth/handler on your Google OAuth 2.0 Web client\n"+
+				"      https://console.cloud.google.com/apis/credentials?project=%s\n"+
+				"      → OAuth 2.0 Client IDs (Web client) → Authorized redirect URIs → + https://%s/__/auth/handler", d, t.project, d))
+		}
 	}
 	for _, d := range needs.Domains {
 		out = append(out, fmt.Sprintf("prove you own %s, once per project — it is yours to prove\n"+
