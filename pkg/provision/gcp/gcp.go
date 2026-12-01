@@ -190,6 +190,11 @@ var mutatingVerbs = []string{
 	// but it puts a phantom entry in the audit trail a person will later
 	// try to explain. The operator re-runs if it failed.
 	":addVersion",
+	// firebase:provisionFirebaseApp (preflight.go) starts a v1alpha LRO
+	// that mutates the web app's Google OAuth client redirect URIs. Its
+	// concurrent retry semantics are not formally documented as idempotent,
+	// and deploy already re-runs it best-effort on every run.
+	":provisionFirebaseApp",
 }
 
 // idempotent reports whether re-sending this request is safe. GET and
