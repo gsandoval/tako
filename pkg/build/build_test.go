@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -243,5 +244,27 @@ func TestPushErrorTaxonomy(t *testing.T) {
 				t.Fatalf("status %d error %q\n  missing %q", c.status, err, want)
 			}
 		}
+	}
+}
+
+func TestDefaultBaseForService(t *testing.T) {
+	goDir := t.TempDir()
+	if got := defaultBaseForService(goDir, "api", ""); got != DefaultBase {
+		t.Fatalf("Go service base = %q, want %q", got, DefaultBase)
+	}
+
+	cfDir := t.TempDir()
+	mainCfDir := filepath.Join(cfDir, ".tako", "gen", "web")
+	if err := os.MkdirAll(mainCfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainCfDir, "main.cf"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultBaseForService(cfDir, "web", ""); got != DefaultCfireBase {
+		t.Fatalf("cfire service base = %q, want %q", got, DefaultCfireBase)
+	}
+	if got := defaultBaseForService(cfDir, "web", "custom/base:v1"); got != "custom/base:v1" {
+		t.Fatalf("explicit base override = %q, want custom/base:v1", got)
 	}
 }

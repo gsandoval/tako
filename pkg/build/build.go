@@ -88,7 +88,7 @@ func Service(opts Options, service string) (Result, error) {
 	}
 	defer os.Remove(bin)
 
-	base, baseRef, err := resolveBase(opts.Base)
+	base, baseRef, err := resolveBase(defaultBaseForService(opts.Dir, service, opts.Base))
 	if err != nil {
 		return Result{}, err
 	}
@@ -158,6 +158,21 @@ func compile(dir, service string) (path string, size int64, err error) {
 		return "", 0, err
 	}
 	return out, info.Size(), nil
+}
+
+// defaultBaseForService chooses DefaultCfireBase for generated cfire services
+// (which need cc-debian12's libgcc_s alongside libc++) when no explicit base
+// was requested, and DefaultBase for pure-Go services.
+func defaultBaseForService(dir, service, explicitBase string) string {
+	if explicitBase != "" {
+		return explicitBase
+	}
+	if dir != "" && service != "" {
+		if _, err := os.Stat(filepath.Join(dir, ".tako", "gen", service, "main.cf")); err == nil {
+			return DefaultCfireBase
+		}
+	}
+	return DefaultBase
 }
 
 // resolveBase fetches the base image and pins its digest.

@@ -102,3 +102,78 @@ fn handle_hook(ctx: tako.Ctx, req: tako.WebhookReq) -> void! {}
 		}
 	})
 }
+
+func TestCfireResourceEdgesLeastPrivilege(t *testing.T) {
+	dir := t.TempDir()
+	cfCode := `package site
+
+import "core:tako"
+
+type Signup struct {
+	id:    str ` + "`entity:\"id\" json:\"id\"`" + `
+	email: str ` + "`entity:\"index\" json:\"email\"`" + `
+}
+
+type EmailReq struct {
+	email: str ` + "`json:\"email\"`" + `
+}
+
+Signups := tako.entity[Signup]("signups")
+Uploads := tako.bucket("uploads")
+Jobs    := tako.queue[EmailReq]("jobs")
+
+Web   := tako.service("site")
+Home  := tako.page("GET /", handle_home)
+Join  := tako.api("POST /api/join", handle_join)
+Admin := tako.api("GET /api/admin", handle_admin)
+
+fn save_signup(ctx: tako.Ctx, email: str) -> void! {
+	try Signups.put(ctx, Signup{id: email, email: email})
+	try Jobs.enqueue(ctx, EmailReq{email: email})
+}
+
+fn handle_home(ctx: tako.Ctx, _req: tako.Empty) -> str! {
+	// Mentions Signups.put in comment and string literal; neither should emit edges.
+	_ = "Signups.put(ctx, x)"
+	return "<h1>home</h1>"
+}
+
+fn handle_join(ctx: tako.Ctx, req: EmailReq) -> str! {
+	try save_signup(ctx, req.email)
+	return "ok"
+}
+
+fn handle_admin(ctx: tako.Ctx, _req: tako.Empty) -> str! {
+	_ = try Signups.list(ctx)
+	_ = try Uploads.signed_upload(ctx, "file.png")
+	return "ok"
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "app.cf"), []byte(cfCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tg, err := Analyze(Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+
+	got := map[string]bool{}
+	for _, e := range tg.Edges {
+		key := e.From + "->" + e.ToKind + ":" + e.To + "(" + e.Verb + ")"
+		got[key] = true
+		if e.From == "Home" {
+			t.Fatalf("handler Home does not call any resource, yet got edge %+v", e)
+		}
+	}
+	wants := []string{
+		"Join->entity:signups(write)",
+		"Join->queue:jobs(publish)",
+		"Admin->entity:signups(read)",
+		"Admin->bucket:uploads(sign)",
+	}
+	for _, w := range wants {
+		if !got[w] {
+			t.Fatalf("missing expected edge %s; got edges=%+v", w, tg.Edges)
+		}
+	}
+}

@@ -798,6 +798,10 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 		})
 	}
 
+	// Emit per-handler resource edges by walking each handler's transitive
+	// same-package call graph over stripped .cf function bodies.
+	extractCfireResourceEdges(filePaths, outline, graph)
+
 	applyDomains(graph, &errs)
 	checkRouteConflicts(graph, &errs)
 	checkMixedIngress(graph.Handlers, &errs)
@@ -995,4 +999,256 @@ func parseCfireRouteOpts(raw string) cfireRouteOpts {
 		out.tool = m[1]
 	}
 	return out
+}
+
+var (
+	cfireFnDeclRe     = regexp.MustCompile(`\b(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	cfireCallIdentRe  = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	cfireResMethodRe  = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+)
+
+// stripCfireCommentsAndStrings replaces comments and string literals with spaces
+// so brace-depth scanning and identifier matching ignore HTML/SQL/prose text.
+func stripCfireCommentsAndStrings(src string) string {
+	b := []byte(src)
+	out := make([]byte, len(b))
+	for i := 0; i < len(b); i++ {
+		if i+1 < len(b) && b[i] == '/' && b[i+1] == '/' {
+			out[i] = ' '
+			out[i+1] = ' '
+			i += 2
+			for i < len(b) && b[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+			if i < len(b) {
+				out[i] = '\n'
+			}
+			continue
+		}
+		if i+1 < len(b) && b[i] == '/' && b[i+1] == '*' {
+			out[i] = ' '
+			out[i+1] = ' '
+			i += 2
+			for i+1 < len(b) && !(b[i] == '*' && b[i+1] == '/') {
+				out[i] = ' '
+				i++
+			}
+			if i+1 < len(b) {
+				out[i] = ' '
+				out[i+1] = ' '
+				i++
+			}
+			continue
+		}
+		if b[i] == '"' || b[i] == '`' {
+			q := b[i]
+			out[i] = ' '
+			i++
+			for i < len(b) && b[i] != q {
+				if q == '"' && b[i] == '\\' && i+1 < len(b) {
+					out[i] = ' '
+					out[i+1] = ' '
+					i += 2
+					continue
+				}
+				out[i] = ' '
+				i++
+			}
+			if i < len(b) {
+				out[i] = ' '
+			}
+			continue
+		}
+		out[i] = b[i]
+	}
+	return string(out)
+}
+
+func parseCfireFunctionBodies(src string) map[string]string {
+	clean := stripCfireCommentsAndStrings(src)
+	bodies := map[string]string{}
+	locs := cfireFnDeclRe.FindAllStringSubmatchIndex(clean, -1)
+	for _, loc := range locs {
+		name := clean[loc[2]:loc[3]]
+		// Match balanced parameter parens starting at the '(' in loc[0]:loc[1].
+		parenDepth := 1
+		pos := loc[1]
+		for pos < len(clean) && parenDepth > 0 {
+			switch clean[pos] {
+			case '(':
+				parenDepth++
+			case ')':
+				parenDepth--
+			}
+			pos++
+		}
+		// Advance to opening '{' of the function body.
+		for pos < len(clean) && clean[pos] != '{' {
+			if clean[pos] == ';' {
+				break
+			}
+			pos++
+		}
+		if pos >= len(clean) || clean[pos] != '{' {
+			continue
+		}
+		bodyStart := pos + 1
+		braceDepth := 1
+		pos++
+		for pos < len(clean) && braceDepth > 0 {
+			switch clean[pos] {
+			case '{':
+				braceDepth++
+			case '}':
+				braceDepth--
+			}
+			pos++
+		}
+		if braceDepth == 0 {
+			bodies[name] = clean[bodyStart : pos-1]
+		}
+	}
+	return bodies
+}
+
+func cfireResourceVerb(kind, method string) (string, bool) {
+	switch kind {
+	case "entity":
+		switch method {
+		case "get", "list", "query", "count", "scan", "lookup":
+			return "read", true
+		case "put", "create", "update", "delete", "tx", "set":
+			return "write", true
+		}
+	case "bucket":
+		switch method {
+		case "get", "open", "stat", "list", "read":
+			return "read", true
+		case "put", "create", "delete", "take", "write":
+			return "write", true
+		case "signed_upload", "sign":
+			return "sign", true
+		}
+	case "queue", "topic":
+		switch method {
+		case "enqueue", "publish", "send":
+			return "publish", true
+		}
+	case "secret":
+		switch method {
+		case "get", "value", "str":
+			return "read", true
+		}
+	case "auth":
+		switch method {
+		case "get", "list", "verify":
+			return "read", true
+		case "users", "create", "set_role", "delete", "update":
+			return "write", true
+		}
+	}
+	return "", false
+}
+
+func extractCfireResourceEdges(filePaths []string, outline cfireOutlineOutput, graph *AppGraph) {
+	// Map package -> fnName -> cleaned body.
+	pkgFnBodies := map[string]map[string]string{}
+	for _, p := range filePaths {
+		f := outline.Files[p]
+		pkgName := f.Package
+		if pkgName == "" {
+			pkgName = "main"
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if pkgFnBodies[pkgName] == nil {
+			pkgFnBodies[pkgName] = map[string]string{}
+		}
+		for fnName, body := range parseCfireFunctionBodies(string(raw)) {
+			pkgFnBodies[pkgName][fnName] = body
+		}
+	}
+
+	// Index declared resources by (package, shortVarName).
+	type resKey struct{ pkg, shortVar string }
+	resByVar := map[resKey]Resource{}
+	for _, r := range graph.Resources {
+		if r.Var == "" {
+			continue
+		}
+		short := strings.TrimPrefix(r.Var, r.Package+".")
+		resByVar[resKey{pkg: r.Package, shortVar: short}] = r
+	}
+
+	seen := map[Edge]bool{}
+	var extracted []Edge
+	for _, h := range graph.Handlers {
+		if h.FuncName == "" {
+			continue
+		}
+		bodies := pkgFnBodies[h.Package]
+		if len(bodies) == 0 {
+			continue
+		}
+		// Strip pkg. prefix if FuncName is package-qualified.
+		entryFn := strings.TrimPrefix(h.FuncName, h.Package+".")
+		if _, ok := bodies[entryFn]; !ok {
+			continue
+		}
+		// Transitive closure of same-package helper functions reachable from entryFn.
+		visited := map[string]bool{entryFn: true}
+		queue := []string{entryFn}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			body := bodies[cur]
+			for _, m := range cfireResMethodRe.FindAllStringSubmatch(body, -1) {
+				if r, ok := resByVar[resKey{pkg: h.Package, shortVar: m[1]}]; ok {
+					if verb, ok := cfireResourceVerb(r.Kind, m[2]); ok {
+						e := Edge{
+							From:   h.Var,
+							To:     r.Name,
+							ToKind: r.Kind,
+							Kind:   "resource",
+							Verb:   verb,
+						}
+						if !seen[e] {
+							seen[e] = true
+							extracted = append(extracted, e)
+						}
+					}
+				}
+			}
+			for _, cm := range cfireCallIdentRe.FindAllStringSubmatch(body, -1) {
+				callee := cm[1]
+				if !visited[callee] {
+					if _, isLocalFn := bodies[callee]; isLocalFn {
+						visited[callee] = true
+						queue = append(queue, callee)
+					}
+				}
+			}
+		}
+	}
+
+	sort.Slice(extracted, func(i, j int) bool {
+		a, b := extracted[i], extracted[j]
+		if a.From != b.From {
+			return a.From < b.From
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.ToKind != b.ToKind {
+			return a.ToKind < b.ToKind
+		}
+		if a.To != b.To {
+			return a.To < b.To
+		}
+		return a.Verb < b.Verb
+	})
+	graph.Edges = append(graph.Edges, extracted...)
 }
