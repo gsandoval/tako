@@ -45,6 +45,17 @@ const (
 	firebaseHost   = "firebase.googleapis.com"
 )
 
+// implicitHosts are GCP API hosts called by this package that are NOT
+// enabled/probed via Requirements(Needs), listed explicitly so
+// TestEveryCalledHostIsAccountedFor can distinguish intentional
+// omissions from forgotten APIs.
+var implicitHosts = []string{
+	serviceuseHost, // probes & enables every other API
+	billingHost,    // probed during `tako setup` to warn if billing is disabled
+	loggingHost,    // enabled by default on GCP projects; used by `tako logs`
+	firebaseHost,   // best-effort OAuth redirect registration in ensureFirebaseGoogleRedirectURIs
+}
+
 // Client is one authenticated deploy target.
 type Client struct {
 	HC      *http.Client

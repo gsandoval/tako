@@ -2,10 +2,39 @@ package gcp
 
 import (
 	"os"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func fullNeeds(t *testing.T) Needs {
+	t.Helper()
+	n := Needs{
+		Datastore:     true,
+		PubSub:        true,
+		Scheduler:     true,
+		Tasks:         true,
+		Secrets:       []string{"s"},
+		Metrics:       true,
+		SignBlob:      true,
+		Domains:       []string{"example.com"},
+		AuthProviders: []string{"google"},
+		EntityTTL:     true,
+		DNSProject:    "dns-proj",
+		VertexAI:      true,
+	}
+	rv := reflect.ValueOf(n)
+	rt := rv.Type()
+	for i := range rv.NumField() {
+		if rv.Field(i).IsZero() {
+			t.Fatalf("fullNeeds omitted field %s.%s — update fullNeeds(t) so doc and host coverage checks exercise every field",
+				rt.Name(), rt.Field(i).Name)
+		}
+	}
+	return n
+}
 
 // docs/tako-cloud-permissions.md's Layer 1 table has been the source of
 // truth for the deployer's roles since before any code knew them: it is
@@ -38,17 +67,78 @@ func TestEveryRoleSetupCanGrantIsInThePermissionsDoc(t *testing.T) {
 
 	// Every surface an app can declare, so the union is everything
 	// Requirements can ever ask for.
-	_, perms := Requirements(Needs{
-		Datastore: true, PubSub: true, Scheduler: true, Tasks: true,
-		Secrets: []string{"s"}, Metrics: true, SignBlob: true,
-		Domains: []string{"example.com"}, AuthProviders: []string{"google"},
-	})
+	_, perms := Requirements(fullNeeds(t))
 	for _, p := range perms {
 		if !documented[p.Role] {
 			t.Errorf("setup can grant %s (for %s) and the permissions doc's tables never "+
 				"mention it — the doc is what an operator reads when setup cannot grant, "+
 				"and what a platform team approves", p.Role, p.Name)
 		}
+	}
+}
+
+// TestEveryCalledHostIsAccountedFor ensures every Google API host passed
+// to Client.url in pkg/provision/gcp appears either in Requirements(fullNeeds)
+// or in implicitHosts with an explicit rationale, and that no host constant
+// in gcp.go goes unaccounted.
+func TestEveryCalledHostIsAccountedFor(t *testing.T) {
+	apis, _ := Requirements(fullNeeds(t))
+	accounted := map[string]bool{}
+	for _, api := range apis {
+		accounted[api] = true
+	}
+	for _, api := range implicitHosts {
+		accounted[api] = true
+	}
+
+	gcpSrc, err := os.ReadFile("gcp.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	constRe := regexp.MustCompile(`([a-zA-Z0-9_]+Host)\s*=\s*"([^"]+)"`)
+	hostConsts := map[string]string{}
+	for _, m := range constRe.FindAllStringSubmatch(string(gcpSrc), -1) {
+		hostConsts[m[1]] = m[2]
+	}
+	if len(hostConsts) < 15 {
+		t.Fatalf("found only %d *Host constants in gcp.go — pattern drifted", len(hostConsts))
+	}
+	for name, val := range hostConsts {
+		if !accounted[val] {
+			t.Errorf("host constant %s = %q in gcp.go is in neither Requirements(fullNeeds) nor implicitHosts", name, val)
+		}
+	}
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	urlRe := regexp.MustCompile(`\.url\(\s*([a-zA-Z0-9_]+Host)\b`)
+	calledCount := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range urlRe.FindAllStringSubmatch(string(src), -1) {
+			calledCount++
+			constName := m[1]
+			hostVal, ok := hostConsts[constName]
+			if !ok {
+				t.Errorf("%s calls c.url(%s, ...) but %s is not declared in gcp.go", name, constName, constName)
+				continue
+			}
+			if !accounted[hostVal] && !slices.Contains(apis, hostVal) {
+				t.Errorf("%s calls c.url(%s=%q, ...) which is in neither Requirements(fullNeeds) nor implicitHosts", name, constName, hostVal)
+			}
+		}
+	}
+	if calledCount == 0 {
+		t.Fatal("scanned no c.url(*Host, ...) call sites — test regex broke")
 	}
 }
 

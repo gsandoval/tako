@@ -483,13 +483,17 @@ func (c *Client) EnsureAuthClient(ctx context.Context, hosts, providers []string
 	if sub == "" {
 		sub = c.Project
 	}
-	if mutate && c.Base == "" && slices.Contains(providers, "google") {
+	if mutate && slices.Contains(providers, "google") {
 		allDomains := append([]string{}, current...)
 		allDomains = append(allDomains, missing...)
 		c.ensureFirebaseGoogleRedirectURIs(ctx, allDomains, sub+".firebaseapp.com", say)
 	}
 	return AuthClient{APIKey: config.Client.APIKey, AuthDomain: sub + ".firebaseapp.com"}, nil
 }
+
+// firebasePollInterval paces LRO polling in ensureFirebaseGoogleRedirectURIs;
+// tests override it to keep fake-server polling instantaneous.
+var firebasePollInterval = time.Second
 
 // ensureFirebaseGoogleRedirectURIs registers https://<host>/__/auth/handler
 // on the project's Google OAuth 2.0 Web Client via the Firebase Management
@@ -520,7 +524,7 @@ func (c *Client) ensureFirebaseGoogleRedirectURIs(ctx context.Context, domains [
 		}
 		if err := c.doIdentity(ctx, http.MethodPost, c.url(firebaseHost, "/v1beta1/projects/%s/webApps", c.Project), map[string]any{"displayName": "Default Web App"}, &createOp); err == nil && createOp.Name != "" {
 			for range 15 {
-				time.Sleep(time.Second)
+				time.Sleep(firebasePollInterval)
 				var op struct {
 					Done     bool `json:"done"`
 					Response struct {
@@ -573,7 +577,7 @@ func (c *Client) ensureFirebaseGoogleRedirectURIs(ctx context.Context, domains [
 	}
 	if err := c.doIdentity(ctx, http.MethodPost, c.url(firebaseHost, "/v1alpha/firebase:provisionFirebaseApp"), payload, &provOp); err == nil && provOp.Name != "" {
 		for range 20 {
-			time.Sleep(time.Second)
+			time.Sleep(firebasePollInterval)
 			var op struct {
 				Done bool `json:"done"`
 			}

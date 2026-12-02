@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -598,6 +599,100 @@ func TestTheQuotaProjectDenialNamesItsGrant(t *testing.T) {
 	for _, want := range []string{"cannot bill API calls to p", "serviceUsageConsumer"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q\n  missing %q", err, want)
+		}
+	}
+}
+
+// TestNoBaseBypassOutsideURL ensures no production code in pkg/provision/gcp
+// checks Client.Base outside Client.url — a branch like `c.Base == ""`
+// silently skips real logic under fakeAPI tests.
+func TestNoBaseBypassOutsideURL(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || name == "gcp.go" {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(src), ".Base") {
+			t.Errorf("%s references Client.Base outside gcp.go — tests must exercise the same code paths as production", name)
+		}
+	}
+}
+
+// TestEnsureAuthRegistersFirebaseRedirectURIs exercises the full fake-server
+// path through EnsureAuthClient including ensureFirebaseGoogleRedirectURIs
+// and :provisionFirebaseApp.
+func TestEnsureAuthRegistersFirebaseRedirectURIs(t *testing.T) {
+	origPoll := firebasePollInterval
+	firebasePollInterval = time.Millisecond
+	t.Cleanup(func() { firebasePollInterval = origPoll })
+
+	var gotQuota string
+	var gotBody map[string]any
+	var provCalls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/identitytoolkit.googleapis.com/admin/v2/projects/p/config":
+			_, _ = w.Write([]byte(`{"client":{"apiKey":"test-api-key","firebaseSubdomain":"p"},"authorizedDomains":["localhost"]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/identitytoolkit.googleapis.com/admin/v2/projects/p/defaultSupportedIdpConfigs":
+			_, _ = w.Write([]byte(`{"defaultSupportedIdpConfigs":[{"name":"projects/p/defaultSupportedIdpConfigs/google.com","enabled":true,"clientId":"123456.apps.googleusercontent.com"}]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/identitytoolkit.googleapis.com/admin/v2/projects/p/config":
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/firebase.googleapis.com/v1beta1/projects/p/webApps":
+			_, _ = w.Write([]byte(`{"apps":[{"appId":"1:123:web:abc","displayName":"Default Web App"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/firebase.googleapis.com/v1alpha/firebase:provisionFirebaseApp":
+			provCalls++
+			gotQuota = r.Header.Get("X-Goog-User-Project")
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			_, _ = w.Write([]byte(`{"name":"operations/prov-1"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/firebase.googleapis.com/v1beta1/operations/prov-1":
+			_, _ = w.Write([]byte(`{"done":true}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := &Client{HC: srv.Client(), Project: "p", Region: "us-central1", Base: srv.URL}
+	ac, err := c.EnsureAuthClient(context.Background(), []string{"app.example.com"}, []string{"google"}, true, func(string, ...any) {})
+	if err != nil {
+		t.Fatalf("EnsureAuthClient: %v", err)
+	}
+	if ac.APIKey != "test-api-key" || ac.AuthDomain != "p.firebaseapp.com" {
+		t.Fatalf("AuthClient = %+v", ac)
+	}
+	if provCalls != 1 {
+		t.Fatalf(":provisionFirebaseApp calls = %d, want 1", provCalls)
+	}
+	if gotQuota != "p" {
+		t.Errorf("X-Goog-User-Project = %q, want %q", gotQuota, "p")
+	}
+	if gotBody["appNamespace"] != "1:123:web:abc" {
+		t.Errorf("appNamespace = %v, want 1:123:web:abc", gotBody["appNamespace"])
+	}
+	authIn, _ := gotBody["firebaseAuthInput"].(map[string]any)
+	provCfg, _ := authIn["googleSigninProviderConfig"].(map[string]any)
+	rawURIs, _ := provCfg["oauthRedirectUris"].([]any)
+	var uris []string
+	for _, u := range rawURIs {
+		if s, ok := u.(string); ok {
+			uris = append(uris, s)
+		}
+	}
+	for _, want := range []string{"https://p.firebaseapp.com/__/auth/handler", "https://app.example.com/__/auth/handler"} {
+		if !slices.Contains(uris, want) {
+			t.Errorf("oauthRedirectUris = %v, missing %q", uris, want)
 		}
 	}
 }

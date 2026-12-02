@@ -34,6 +34,36 @@ type testEnv struct {
 	service      string
 }
 
+func copyHelloFixture(t *testing.T) string {
+	t.Helper()
+	srcDir := repoPath(t, "examples/hello")
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "hello")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := repoPath(t, ".")
+	for _, name := range []string{"hello.go", "go.mod", "go.sum"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "go.mod" {
+			data = []byte(strings.ReplaceAll(string(data), "replace github.com/gsandoval/tako => ../..", "replace github.com/gsandoval/tako => "+root))
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Mirror the repository's workspace so temp-dir builds resolve tako and its
+	// transitive sums without touching the shared examples/hello directory.
+	goWork := "go 1.26\n\nuse (\n\t./hello\n\t" + root + "\n)\n"
+	if err := os.WriteFile(filepath.Join(parent, "go.work"), []byte(goWork), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func setup(t *testing.T) testEnv {
 	t.Helper()
 	srv := httptest.NewServer(registry.New())
@@ -60,7 +90,9 @@ func setup(t *testing.T) testEnv {
 		t.Fatal(err)
 	}
 
-	dir := repoPath(t, "examples/hello")
+	// Copy examples/hello into an isolated TempDir so parallel packages never
+	// race on examples/hello/.tako/gen/.
+	dir := copyHelloFixture(t)
 	graph, err := analyzer.Analyze(analyzer.Config{Dir: dir})
 	if err != nil {
 		t.Fatal(err)
@@ -266,5 +298,39 @@ func TestDefaultBaseForService(t *testing.T) {
 	}
 	if got := defaultBaseForService(cfDir, "web", "custom/base:v1"); got != "custom/base:v1" {
 		t.Fatalf("explicit base override = %q, want custom/base:v1", got)
+	}
+
+	// Verify real codegen.Generate output selects DefaultBase for Go and
+	// DefaultCfireBase for cfire services.
+	realGoDir := copyHelloFixture(t)
+	goGraph, err := analyzer.Analyze(analyzer.Config{Dir: realGoDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := codegen.Generate(goGraph, realGoDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultBaseForService(realGoDir, goGraph.Services[0].Name, ""); got != DefaultBase {
+		t.Fatalf("analyzed Go service base = %q, want %q", got, DefaultBase)
+	}
+
+	realCfDir := t.TempDir()
+	cfGallery := repoPath(t, "examples/cfire-gallery/gallery.cf")
+	cfBytes, err := os.ReadFile(cfGallery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realCfDir, "gallery.cf"), cfBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfGraph, err := analyzer.Analyze(analyzer.Config{Dir: realCfDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := codegen.Generate(cfGraph, realCfDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultBaseForService(realCfDir, cfGraph.Services[0].Name, ""); got != DefaultCfireBase {
+		t.Fatalf("analyzed cfire service base = %q, want %q", got, DefaultCfireBase)
 	}
 }

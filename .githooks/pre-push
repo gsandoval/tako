@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "pre-push: running go test -count=1 ./..."
+exec go test -count=1 ./...

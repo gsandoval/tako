@@ -46,12 +46,39 @@ func TestFlagsListJSON(t *testing.T) {
 	}
 }
 
+func copyHelloFixture(t *testing.T, takoRoot string) string {
+	t.Helper()
+	srcDir := filepath.Join(takoRoot, "examples", "hello")
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "hello")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"hello.go", "go.mod", "go.sum"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "go.mod" {
+			data = []byte(strings.ReplaceAll(string(data), "replace github.com/gsandoval/tako => ../..", "replace github.com/gsandoval/tako => "+takoRoot))
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	goWork := "go 1.26\n\nuse (\n\t./hello\n\t" + takoRoot + "\n)\n"
+	if err := os.WriteFile(filepath.Join(parent, "go.work"), []byte(goWork), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestGenOpenAPIAndAgentsAndCallCLI(t *testing.T) {
 	takoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(takoRoot, "examples", "hello")
+	dir := copyHelloFixture(t, takoRoot)
 	origDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +87,6 @@ func TestGenOpenAPIAndAgentsAndCallCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_ = os.RemoveAll(filepath.Join(dir, ".tako"))
 		_ = os.Chdir(origDir)
 	}()
 
