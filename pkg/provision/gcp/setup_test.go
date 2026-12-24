@@ -13,11 +13,14 @@ import (
 // setupServer is a fake project: which APIs are on, which permissions
 // the caller holds, and a record of every mutating call.
 type setupServer struct {
-	enabled map[string]bool
-	perms   []string
-	policy  map[string][]string // role → members
-	writes  []string            // method+path of everything non-GET
-	srv     *httptest.Server
+	enabled          map[string]bool
+	perms            []string
+	policy           map[string][]string // role → members
+	writes           []string            // method+path of everything non-GET
+	firebaseAttached bool
+	identityInit     bool
+	verified         []string
+	srv              *httptest.Server
 }
 
 func newSetupServer(t *testing.T, enabled map[string]bool, perms []string) *setupServer {
@@ -74,6 +77,33 @@ func newSetupServer(t *testing.T, enabled map[string]bool, perms []string) *setu
 				state = "ENABLED"
 			}
 			_, _ = w.Write([]byte(`{"state":"` + state + `"}`))
+		case strings.Contains(path, ":addFirebase"):
+			f.firebaseAttached = true
+			_, _ = w.Write([]byte(`{"done":true}`))
+		case strings.HasSuffix(path, "/firebase.googleapis.com/v1beta1/projects/p"):
+			if !f.firebaseAttached {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":404,"message":"project not found"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"projectId":"p"}`))
+		case strings.Contains(path, ":initializeAuth"):
+			f.identityInit = true
+			_, _ = w.Write([]byte(`{}`))
+		case strings.Contains(path, "/identitytoolkit.googleapis.com/admin/v2/projects/") && strings.HasSuffix(path, "/config"):
+			if !f.identityInit {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":404,"message":"CONFIGURATION_NOT_FOUND"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"signIn":{}}`))
+		case strings.HasSuffix(path, "/authorizeddomains"):
+			var doms []map[string]any
+			for _, id := range f.verified {
+				doms = append(doms, map[string]any{"id": id})
+			}
+			out, _ := json.Marshal(map[string]any{"domains": doms})
+			_, _ = w.Write(out)
 		case strings.Contains(path, "/databases"):
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"no database"}}`))
@@ -272,5 +302,71 @@ func TestNoBillingAccountSaysSo(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("billing refusal missing %q:\n%s", want, err)
 		}
+	}
+}
+
+func TestSetupAddsFirebaseAndInitializesIdentityPlatform(t *testing.T) {
+	f := newSetupServer(t, warmProject(), nil)
+	ctx := context.Background()
+	needs := Needs{AuthProviders: []string{"google"}}
+
+	plan, err := f.client().PlanSetup(ctx, needs, "user:a@b.c", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !has(plan.EnableAPIs, firebaseHost) {
+		t.Errorf("expected %s in EnableAPIs (%v)", firebaseHost, plan.EnableAPIs)
+	}
+	if !has(plan.EnableAPIs, identityHost) {
+		t.Errorf("expected %s in EnableAPIs (%v)", identityHost, plan.EnableAPIs)
+	}
+	if !plan.AddFirebase {
+		t.Error("expected AddFirebase = true for project without Firebase attached")
+	}
+	if !plan.InitIdentityPlatform {
+		t.Error("expected InitIdentityPlatform = true for uninitialized Identity Platform")
+	}
+
+	if err := f.client().ApplySetup(ctx, plan, func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	if !f.firebaseAttached {
+		t.Error("expected ApplySetup to call :addFirebase")
+	}
+	if !f.identityInit {
+		t.Error("expected ApplySetup to call :initializeAuth")
+	}
+
+	second, err := f.client().PlanSetup(ctx, needs, "user:a@b.c", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !second.Empty() {
+		t.Errorf("expected empty setup plan after convergence, got %+v", second)
+	}
+}
+
+func TestUnverifiedDomainsSkipsVerifiedAndDedupesBase(t *testing.T) {
+	f := newSetupServer(t, warmProject(), nil)
+	f.verified = []string{"batchissued.com"}
+
+	got := f.client().UnverifiedDomains(context.Background(), []string{
+		"batchissued.com",
+		"admin.batchissued.com",
+		"www.batchissued.com",
+		"dawnpatrol.batchissued.com",
+	})
+	if len(got) != 0 {
+		t.Errorf("expected no unverified domains when root is verified, got %v", got)
+	}
+
+	f.verified = nil
+	unv := f.client().UnverifiedDomains(context.Background(), []string{
+		"shop.example.com",
+		"admin.example.com",
+		"example.com",
+	})
+	if len(unv) != 1 || unv[0] != "example.com" {
+		t.Errorf("expected [example.com] deduplicated, got %v", unv)
 	}
 }

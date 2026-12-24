@@ -126,6 +126,7 @@ func bootGCP(opts gcpb.Options) error {
 	if err != nil {
 		return err
 	}
+	hooks.AccessSecret = c.AccessSecret
 	// Package-wide secret resolution (C4 call (a)): every service of
 	// the app resolves every declared secret, so SecretHandle.Value
 	// never fails at request time in any of them. Freshly deployed

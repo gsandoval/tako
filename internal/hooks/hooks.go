@@ -145,6 +145,9 @@ func JobQueue(name string) string { return "_job:" + name }
 // declared via tako.Secret, so boot can refuse to start with any unset.
 var DeclaredSecrets func() []string
 
+// AccessSecret, when set (bootGCP), reads the named secret from GCP Secret Manager.
+var AccessSecret func(ctx context.Context, name string) (string, error)
+
 // HandlerInfo is set by the SDK at init: it opens a Handler record for
 // the runtime — kind, bound source (queue or topic name), and the
 // payload-decoding invoke closure (typed func(tako.Ctx, []byte) error,

@@ -179,6 +179,16 @@ func ctxHeaderBridge(id uint64, name string) string {
 	return ""
 }
 
+func bridgeHTTPError(status int, errMsg string) error {
+	if errMsg == "" {
+		errMsg = http.StatusText(status)
+	}
+	if status >= http.StatusInternalServerError {
+		return errors.New(errMsg)
+	}
+	return tako.Errorf(status, "%s", errMsg)
+}
+
 func mountWebhookHandler(mux *http.ServeMux, pattern string, opts bridgeRouteOpts, invoke bridgeInvokeFn) {
 	params := bridgePathParams(pattern)
 	ep := tako.Webhook(pattern, func(ctx tako.Ctx, req tako.WebhookReq) error {
@@ -189,10 +199,7 @@ func mountWebhookHandler(mux *http.ServeMux, pattern string, opts bridgeRouteOpt
 		method, rawPath, rawQuery := splitPatternForBridge(pattern)
 		status, _, errMsg := invoke(ctxID, method, rawPath, rawQuery, req.Body)
 		if status >= 400 {
-			if errMsg == "" {
-				errMsg = http.StatusText(status)
-			}
-			return tako.Errorf(status, "%s", errMsg)
+			return bridgeHTTPError(status, errMsg)
 		}
 		return nil
 	})
@@ -200,8 +207,28 @@ func mountWebhookHandler(mux *http.ServeMux, pattern string, opts bridgeRouteOpt
 	mux.Handle(bridgeMuxPattern(pattern), runtime.WebhookHandler(ep, handlerOpts...))
 }
 
+func enforceBridgePolicy(ctx tako.Ctx, policy string) error {
+	pol := strings.TrimSpace(policy)
+	if pol == "" {
+		return nil
+	}
+	u := ctx.User()
+	if strings.TrimSpace(u.ID) == "" && strings.TrimSpace(u.Email) == "" {
+		return tako.Errorf(http.StatusUnauthorized, "sign in required")
+	}
+	for _, r := range u.Roles {
+		if strings.TrimSpace(r) == pol {
+			return nil
+		}
+	}
+	return tako.Errorf(http.StatusForbidden, "role %q required", pol)
+}
+
 func mountPageHandler(mux *http.ServeMux, pattern string, opts bridgeRouteOpts, invoke bridgeInvokeFn) {
 	mux.Handle(bridgeMuxPattern(pattern), runtime.PageRawHandler(func(ctx tako.Ctx, r *http.Request) ([]byte, string, int, bool, string, error) {
+		if err := enforceBridgePolicy(ctx, opts.Policy); err != nil {
+			return nil, "", 0, false, "", err
+		}
 		ctxID := registerCtx(ctx, r)
 		defer unregisterCtx(ctxID)
 
@@ -219,10 +246,7 @@ func mountPageHandler(mux *http.ServeMux, pattern string, opts bridgeRouteOpts, 
 		}
 		status, data, errMsg := invoke(ctxID, method, urlPath, rawQuery, body)
 		if status >= 400 {
-			if errMsg == "" {
-				errMsg = http.StatusText(status)
-			}
-			return nil, "", 0, false, "", tako.Errorf(status, "%s", errMsg)
+			return nil, "", 0, false, "", bridgeHTTPError(status, errMsg)
 		}
 		trimmed := bytes.TrimSpace(data)
 		if bytes.HasPrefix(trimmed, []byte("__tako_redirect:")) {
@@ -245,6 +269,9 @@ func mountPageHandler(mux *http.ServeMux, pattern string, opts bridgeRouteOpts, 
 
 func mountBlobHandler(mux *http.ServeMux, pattern string, opts bridgeRouteOpts, invoke bridgeInvokeFn) {
 	ep := tako.API(pattern, func(ctx tako.Ctx, req bridgeRawReq) (tako.Blob, error) {
+		if err := enforceBridgePolicy(ctx, opts.Policy); err != nil {
+			return tako.Blob{}, err
+		}
 		ctxID := registerCtx(ctx, req.r)
 		defer unregisterCtx(ctxID)
 
@@ -262,10 +289,7 @@ func mountBlobHandler(mux *http.ServeMux, pattern string, opts bridgeRouteOpts, 
 		}
 		status, data, errMsg := invoke(ctxID, method, urlPath, rawQuery, body)
 		if status >= 400 {
-			if errMsg == "" {
-				errMsg = http.StatusText(status)
-			}
-			return tako.Blob{}, tako.Errorf(status, "%s", errMsg)
+			return tako.Blob{}, bridgeHTTPError(status, errMsg)
 		}
 		ct := ""
 		payload := data

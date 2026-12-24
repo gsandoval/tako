@@ -334,3 +334,40 @@ func TestDefaultBaseForService(t *testing.T) {
 		t.Fatalf("analyzed cfire service base = %q, want %q", got, DefaultCfireBase)
 	}
 }
+
+func TestPushLocalMatchesLocalBuildDigest(t *testing.T) {
+	env := setup(t)
+	localRes, err := Service(Options{Dir: env.dir, App: "hello", Base: env.base}, env.service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if localRes.Pushed {
+		t.Fatal("expected local build Pushed = false")
+	}
+
+	pushedRes, err := PushLocal(Options{Dir: env.dir, App: "hello", Repo: env.registryHost + "/tako"}, env.service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pushedRes.Pushed {
+		t.Fatal("expected PushLocal Pushed = true")
+	}
+	if pushedRes.Digest != localRes.Digest {
+		t.Fatalf("PushLocal digest = %s, want %s", pushedRes.Digest, localRes.Digest)
+	}
+	ref, err := name.ParseReference(pushedRes.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pulled, err := remote.Image(ref)
+	if err != nil {
+		t.Fatalf("pull pushed layout image: %v", err)
+	}
+	gotDigest, err := pulled.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDigest.String() != localRes.Digest {
+		t.Fatalf("pulled digest = %s, want %s", gotDigest, localRes.Digest)
+	}
+}

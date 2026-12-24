@@ -274,6 +274,9 @@ func csrfMatches(sent, want string) bool {
 // being the two places a site drops its own skin.
 func pageError(w http.ResponseWriter, r *http.Request, ctx tako.Ctx, reqID string, err error, policy string) {
 	if he, ok := err.(interface{ HTTPStatus() int }); ok {
+		if he.HTTPStatus() >= http.StatusInternalServerError {
+			ctx.Log().Error("page error", "err", err, "status", he.HTTPStatus())
+		}
 		// The policy name rides along only on a policy's refusal. A
 		// stale CSRF token is also a 403 on the same route, and a status
 		// page that could not tell them apart would send a signed-in

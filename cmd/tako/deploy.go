@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gsandoval/tako/pkg/analyzer"
@@ -201,12 +202,33 @@ func runDeploy(args []string) error {
 	}
 	repoHost := t.region + "-docker.pkg.dev/" + t.project + "/" + provision.RepoName
 	images := map[string]string{}
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		buildErr error
+		sem      = make(chan struct{}, 4)
+	)
 	for _, svc := range graph.Services {
-		res, err := build.Service(build.Options{Dir: dir, App: app}, svc.Name)
-		if err != nil {
-			return err
-		}
-		images[svc.Name] = repoHost + "/" + svc.Name + "@" + res.Digest
+		wg.Add(1)
+		go func(svcName string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			res, err := build.Service(build.Options{Dir: dir, App: app}, svcName)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if buildErr == nil {
+					buildErr = err
+				}
+				return
+			}
+			images[svcName] = repoHost + "/" + svcName + "@" + res.Digest
+		}(svc.Name)
+	}
+	wg.Wait()
+	if buildErr != nil {
+		return buildErr
 	}
 	fmt.Printf("  building     %d service image(s), digest-pinned\n", len(images))
 
@@ -347,8 +369,15 @@ func runDeploy(args []string) error {
 		return err
 	}
 	for _, svc := range graph.Services {
-		if _, err := build.Service(build.Options{Dir: dir, App: app, Repo: repoHost}, svc.Name); err != nil {
-			return err
+		opts := build.Options{Dir: dir, App: app, Repo: repoHost}
+		var pushErr error
+		if _, err := os.Stat(filepath.Join(dir, ".tako", "images", svc.Name)); err == nil {
+			_, pushErr = build.PushLocal(opts, svc.Name)
+		} else {
+			_, pushErr = build.Service(opts, svc.Name)
+		}
+		if pushErr != nil {
+			return pushErr
 		}
 		fmt.Printf("  ⛅ image      %s\n", images[svc.Name])
 	}

@@ -131,8 +131,8 @@ func runSetup(args []string) error {
 		if err := client.ApplySetup(ctx, roles, say); err != nil {
 			return handOver(err, t.project, principal, roles)
 		}
-		remainder = setupRemainder(ctx, client, t, graph, needs)
 	}
+	remainder = setupRemainder(ctx, client, t, graph, needs)
 	printRemainder(remainder, t)
 	fmt.Printf("\nNext: tako deploy --project %s\n", t.project)
 	return nil
@@ -155,6 +155,15 @@ func printSetupPlan(plan gcp.SetupPlan) {
 		fmt.Printf("\n  Roles for %s — not knowable yet\n", plan.Principal)
 		fmt.Println("    cloudresourcemanager is off, and every IAM read goes through it.")
 		fmt.Println("    It is enabled above; the roles are worked out and granted after.")
+	}
+	if plan.AddFirebase || plan.InitIdentityPlatform {
+		fmt.Printf("\n  Auth & Firebase\n")
+		if plan.AddFirebase {
+			fmt.Println("    + add Firebase to project")
+		}
+		if plan.InitIdentityPlatform {
+			fmt.Println("    + initialize Identity Platform")
+		}
 	}
 	if !plan.Empty() {
 		fmt.Println()
@@ -191,17 +200,13 @@ func setupRemainder(ctx context.Context, client *gcp.Client, t target, graph *an
 			out = append(out, fmt.Sprintf("the Google sign-in provider: Google exposes no public API for\n"+
 				"      creating external OAuth clients, so this one is a console click\n"+
 				"      https://console.firebase.google.com/project/%s/authentication/providers\n"+
-				"      → Google → Enable (pick a support email) → Save", t.project))
-		}
-		for _, d := range needs.Domains {
-			out = append(out, fmt.Sprintf("authorize https://%s/__/auth/handler on your Google OAuth 2.0 Web client\n"+
-				"      https://console.cloud.google.com/apis/credentials?project=%s\n"+
-				"      → OAuth 2.0 Client IDs (Web client) → Authorized redirect URIs → + https://%s/__/auth/handler", d, t.project, d))
+				"      → Google → Enable (pick a support email) → Save\n"+
+				"      (tako deploy automatically registers authorized domains and OAuth redirect URIs once enabled)", t.project))
 		}
 	}
-	for _, d := range needs.Domains {
+	for _, base := range client.UnverifiedDomains(ctx, needs.Domains) {
 		out = append(out, fmt.Sprintf("prove you own %s, once per project — it is yours to prove\n"+
-			"      gcloud domains verify %s", d, d))
+			"      gcloud domains verify %s", base, base))
 	}
 	return out
 }

@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/gsandoval/tako/internal/hooks"
+	"github.com/gsandoval/tako/internal/secrets"
+	"github.com/gsandoval/tako/pkg/runtime"
 	tako "github.com/gsandoval/tako"
 )
 
@@ -117,4 +123,169 @@ func TestBridgeWebhookPageAndBlobHandlers(t *testing.T) {
 	}
 
 	_ = tako.Webhook
+}
+
+func TestBridgeEnforcesPolicyRole(t *testing.T) {
+	if err := runtime.BootLocal(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	runtime.RegisterRoles("admin")
+	preparedSiteSets.Delete("csrf:v1")
+	t.Cleanup(func() {
+		runtime.RegisterRoles()
+		preparedSiteSets.Delete("csrf:v1")
+	})
+
+	csrfOverlay := `{
+		"templates/layout.html": "<!doctype html><html><body>{{block \"content\" .}}{{end}}</body></html>",
+		"templates/form.html": "{{define \"content\"}}<form method=\"POST\">{{csrf}}</form>{{end}}"
+	}`
+	if res := prepareSiteSetBridge("csrf:v1", "", csrfOverlay); res != `{"ok":true}` {
+		t.Fatalf("prepareSiteSetBridge: %s", res)
+	}
+
+	sessH := runtime.SessionHandler("google")
+	mux := http.NewServeMux()
+	mountPageHandler(mux, "GET /admin", bridgeRouteOpts{RequireAuth: true, Policy: "admin"}, func(ctxID uint64, method, urlPath, rawQuery string, body []byte) (int, []byte, string) {
+		ctx, _ := getCtx(ctxID)
+		out, err := renderSiteSetBridge(ctx, "csrf:v1", "form.html", true, `{}`)
+		if err != nil {
+			return 500, nil, err.Error()
+		}
+		return 200, []byte(out), ""
+	})
+	mountPageHandler(mux, "POST /admin/save", bridgeRouteOpts{RequireAuth: true, Policy: "admin"}, func(ctxID uint64, method, urlPath, rawQuery string, body []byte) (int, []byte, string) {
+		return 200, []byte("<!doctype html><html><body>Saved OK</body></html>"), ""
+	})
+
+	// 1. Anonymous request -> 401
+	anonRec := httptest.NewRecorder()
+	mux.ServeHTTP(anonRec, httptest.NewRequest(http.MethodGet, "http://localhost/admin", nil))
+	if anonRec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous status = %d, want 401", anonRec.Code)
+	}
+
+	signIn := func(devUser string, withAdmin bool) []*http.Cookie {
+		form := url.Values{"dev_user": {devUser}, "dev_roles_form": {"1"}}
+		if withAdmin {
+			form.Add("dev_role", "admin")
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/_tako/api/session", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		sessH.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("dev sign-in (%s) status = %d, want 303", devUser, rec.Code)
+		}
+		return rec.Result().Cookies()
+	}
+
+	// 2. Non-admin bob -> 403
+	bobReq := httptest.NewRequest(http.MethodGet, "http://localhost/admin", nil)
+	for _, c := range signIn("bob", false) {
+		bobReq.AddCookie(c)
+	}
+	bobRec := httptest.NewRecorder()
+	mux.ServeHTTP(bobRec, bobReq)
+	if bobRec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin bob status = %d, want 403", bobRec.Code)
+	}
+
+	// 3. Admin alice -> 200 with non-empty CSRF token that unlocks POST /admin/save
+	aliceCookies := signIn("alice", true)
+	aliceReq := httptest.NewRequest(http.MethodGet, "http://localhost/admin", nil)
+	for _, c := range aliceCookies {
+		aliceReq.AddCookie(c)
+	}
+	aliceRec := httptest.NewRecorder()
+	mux.ServeHTTP(aliceRec, aliceReq)
+	body := aliceRec.Body.String()
+	const needle = `name="_csrf" value="`
+	idx := strings.Index(body, needle)
+	if aliceRec.Code != http.StatusOK || idx < 0 {
+		t.Fatalf("admin alice status = %d body=%q, want 200 with _csrf input", aliceRec.Code, body)
+	}
+	rest := body[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end <= 0 {
+		t.Fatalf("rendered _csrf value is empty in %q", body)
+	}
+	csrfVal := rest[:end]
+
+	postForm := url.Values{"_csrf": {csrfVal}}
+	postReq := httptest.NewRequest(http.MethodPost, "http://localhost/admin/save", strings.NewReader(postForm.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range aliceCookies {
+		postReq.AddCookie(c)
+	}
+	postRec := httptest.NewRecorder()
+	mux.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusOK || !strings.Contains(postRec.Body.String(), "Saved OK") {
+		t.Fatalf("admin CSRF POST status = %d body=%q, want 200 Saved OK", postRec.Code, postRec.Body.String())
+	}
+}
+
+func TestBridge500ErrorIsLoggedAndNotOpaqueStatus(t *testing.T) {
+	err500 := bridgeHTTPError(http.StatusInternalServerError, "datastore index missing")
+	if err500 == nil || err500.Error() != "datastore index missing" {
+		t.Fatalf("err500 = %v, want datastore index missing", err500)
+	}
+	if _, ok := err500.(interface{ HTTPStatus() int }); ok {
+		t.Fatalf("500 error should not implement HTTPStatus() so runtime logs underlying cause")
+	}
+
+	var logBuf bytes.Buffer
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	defer slog.SetDefault(prevLog)
+
+	mux := http.NewServeMux()
+	mountPageHandler(mux, "GET /boom", bridgeRouteOpts{}, func(uint64, string, string, string, []byte) (int, []byte, string) {
+		return http.StatusInternalServerError, nil, "datastore index missing"
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/boom", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if !strings.Contains(logBuf.String(), "datastore index missing") {
+		t.Fatalf("expected 500 error message in runtime log, got: %q", logBuf.String())
+	}
+}
+
+func TestResolveBridgeSecretLazyFetchAndCache(t *testing.T) {
+	const name = "TEST_LAZY_BRIDGE_SECRET"
+	secrets.Unset(name)
+	prev := hooks.AccessSecret
+	t.Cleanup(func() {
+		hooks.AccessSecret = prev
+		secrets.Unset(name)
+	})
+
+	calls := 0
+	hooks.AccessSecret = func(_ context.Context, n string) (string, error) {
+		calls++
+		if n == name {
+			return "super-secret-value", nil
+		}
+		return "", os.ErrNotExist
+	}
+
+	got, status, err := resolveBridgeSecret(context.Background(), name)
+	if err != nil || status != http.StatusOK || got != "super-secret-value" {
+		t.Fatalf("first resolve = (%q, %d, %v)", got, status, err)
+	}
+	got2, status2, err2 := resolveBridgeSecret(context.Background(), name)
+	if err2 != nil || status2 != http.StatusOK || got2 != "super-secret-value" {
+		t.Fatalf("second resolve = (%q, %d, %v)", got2, status2, err2)
+	}
+	if calls != 1 {
+		t.Fatalf("AccessSecret calls = %d, want 1 (cached in secrets)", calls)
+	}
+
+	t.Setenv("TEST_ENV_BRIDGE_SECRET", "env-val")
+	gotEnv, statusEnv, errEnv := resolveBridgeSecret(context.Background(), "TEST_ENV_BRIDGE_SECRET")
+	if errEnv != nil || statusEnv != http.StatusOK || gotEnv != "env-val" {
+		t.Fatalf("env resolve = (%q, %d, %v)", gotEnv, statusEnv, errEnv)
+	}
 }

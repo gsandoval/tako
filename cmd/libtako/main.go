@@ -64,6 +64,7 @@ import (
 	tako "github.com/gsandoval/tako"
 	"github.com/gsandoval/tako/internal/boot"
 	"github.com/gsandoval/tako/internal/hooks"
+	"github.com/gsandoval/tako/internal/secrets"
 	"github.com/gsandoval/tako/pkg/backends"
 	"github.com/gsandoval/tako/pkg/backends/local"
 	"github.com/gsandoval/tako/pkg/runtime"
@@ -114,7 +115,9 @@ type testAppInstance struct {
 
 func registerCtx(ctx context.Context, r *http.Request) uint64 {
 	id := atomic.AddUint64(&ctxCounter, 1)
-	if r != nil {
+	if ctx != nil && r != nil {
+		ctxRegistry.Store(id, &bridgeCtxData{ctx: ctx, r: r})
+	} else if r != nil {
 		ctxRegistry.Store(id, r)
 	} else if ctx != nil {
 		ctxRegistry.Store(id, ctx)
@@ -131,6 +134,15 @@ func unregisterCtx(id uint64) {
 func getCtx(id uint64) (context.Context, *http.Request) {
 	val, ok := ctxRegistry.Load(id)
 	if !ok {
+		return context.Background(), nil
+	}
+	if b, ok := val.(*bridgeCtxData); ok {
+		if b.ctx != nil {
+			return b.ctx, b.r
+		}
+		if b.r != nil {
+			return b.r.Context(), b.r
+		}
 		return context.Background(), nil
 	}
 	if req, ok := val.(*http.Request); ok {
@@ -338,6 +350,9 @@ func tako_c_mount_json_opts(pattern *C.char, cb C.tako_http_cb, userData unsafe.
 	}
 
 	ep := tako.API(pat, func(ctx tako.Ctx, req bridgeRawReq) (json.RawMessage, error) {
+		if err := enforceBridgePolicy(ctx, opts.Policy); err != nil {
+			return nil, err
+		}
 		ctxID := registerCtx(ctx, req.r)
 		defer unregisterCtx(ctxID)
 
@@ -351,10 +366,7 @@ func tako_c_mount_json_opts(pattern *C.char, cb C.tako_http_cb, userData unsafe.
 		}
 		status, data, errMsg := invokeCHTTP(cb, userData, ctxID, req.r.Method, req.r.URL.Path, req.r.URL.RawQuery, bodyBytes)
 		if status >= 400 {
-			if errMsg == "" {
-				errMsg = http.StatusText(status)
-			}
-			return nil, tako.Errorf(status, "%s", errMsg)
+			return nil, bridgeHTTPError(status, errMsg)
 		}
 		if len(bytes.TrimSpace(data)) == 0 {
 			return json.RawMessage("null"), nil
@@ -1063,12 +1075,41 @@ func tako_c_lock_with_lease(ctxID C.uint64_t, lockName *C.char, ttlSec C.int32_t
 	return res
 }
 
+var bridgeSecretMu sync.Mutex
+
+func resolveBridgeSecret(ctx context.Context, sName string) (string, int, error) {
+	if val, ok := secrets.Lookup(sName); ok {
+		return val, http.StatusOK, nil
+	}
+	if val, ok := os.LookupEnv(sName); ok {
+		return val, http.StatusOK, nil
+	}
+	if hooks.AccessSecret != nil {
+		bridgeSecretMu.Lock()
+		defer bridgeSecretMu.Unlock()
+		if val, ok := secrets.Lookup(sName); ok {
+			return val, http.StatusOK, nil
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		val, err := hooks.AccessSecret(ctx, sName)
+		if err != nil {
+			return "", http.StatusInternalServerError, fmt.Errorf("secret %q: %w", sName, err)
+		}
+		secrets.Set(sName, val)
+		return val, http.StatusOK, nil
+	}
+	return "", http.StatusNotFound, fmt.Errorf("secret %q not resolved", sName)
+}
+
 //export tako_c_secret_get
 func tako_c_secret_get(ctxID C.uint64_t, secretName *C.char) C.tako_buf_t {
+	ctx, _ := getCtx(uint64(ctxID))
 	sName := C.GoString(secretName)
-	val, ok := os.LookupEnv(sName)
-	if !ok {
-		return makeErrBuf(404, fmt.Sprintf("secret %q not resolved", sName))
+	val, status, err := resolveBridgeSecret(ctx, sName)
+	if err != nil {
+		return makeErrBuf(status, err.Error())
 	}
 	return makeOkBuf([]byte(val))
 }

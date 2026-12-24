@@ -306,6 +306,28 @@ func verifiedFor(verified []string, domain string) bool {
 	return false
 }
 
+// UnverifiedDomains returns the deduplicated registrable base domains for
+// which ownership has not yet been verified on this project. When a root domain
+// like example.com is verified, all its subdomains (a.example.com, etc.) are
+// considered covered and omitted.
+func (c *Client) UnverifiedDomains(ctx context.Context, domains []string) []string {
+	verified, err := c.verifiedDomains(ctx)
+	seen := map[string]bool{}
+	var out []string
+	for _, d := range domains {
+		if err == nil && verifiedFor(verified, d) {
+			continue
+		}
+		base := verifiableBase(d)
+		if base == "" || seen[base] {
+			continue
+		}
+		seen[base] = true
+		out = append(out, base)
+	}
+	return out
+}
+
 // verifiableBase is the name the user actually verifies: the registrable
 // parent for a subdomain, the domain itself for an apex.
 func verifiableBase(domain string) string { return ZoneOf(domain) }

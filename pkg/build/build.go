@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -36,8 +37,9 @@ import (
 // build time — the produced image pins the digest, never the tag.
 const DefaultBase = "gcr.io/distroless/static-debian12:nonroot"
 
-// DefaultCfireBase is the runtime image for cfire services needing glibc and libstdc++.
-const DefaultCfireBase = "gcr.io/distroless/cc-debian12:nonroot"
+// DefaultCfireBase is the runtime image for cfire services on Debian 13 (trixie),
+// providing glibc, C++23 libstdc++6, and OpenSSL 3 (libssl.so.3/libcrypto.so.3).
+const DefaultCfireBase = "gcr.io/distroless/cc-debian13:nonroot"
 
 // epoch is the fixed timestamp stamped on layers and config —
 // determinism beats honest-but-useless build times (ko does the same).
@@ -126,6 +128,15 @@ func compile(dir, service string) (path string, size int64, err error) {
 	mainCf := filepath.Join(dir, ".tako", "gen", service, "main.cf")
 
 	if _, err := os.Stat(mainCf); err == nil {
+		if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+			if !hasNativeCrossToolchain() {
+				imgName := builderImage()
+				if hasDockerBuilder(imgName) {
+					return compileCfireViaDocker(dir, service, out, imgName)
+				}
+				return "", 0, fmt.Errorf("cross-compiling cfire service %s on %s/%s requires Docker builder image %q or native x86_64-linux-gnu-gcc + x86_64-linux-gnu-clang++ toolchain", service, runtime.GOOS, runtime.GOARCH, imgName)
+			}
+		}
 		libPath, _, err := EnsureLibTako(dir, "linux", "amd64")
 		if err != nil {
 			return "", 0, fmt.Errorf("ensuring linux-amd64 libtako: %w", err)
@@ -343,6 +354,48 @@ func writeLayout(path string, img v1.Image) error {
 	idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{Add: img})
 	_, err := layout.Write(path, idx)
 	return err
+}
+
+// PushLocal pushes an already-built OCI layout from .tako/images/<service>
+// to opts.Repo/<service> without recompiling.
+func PushLocal(opts Options, service string) (Result, error) {
+	if opts.Repo == "" {
+		return Result{}, fmt.Errorf("push %s: repo is required", service)
+	}
+	path := filepath.Join(opts.Dir, ".tako", "images", service)
+	lp, err := layout.FromPath(path)
+	if err != nil {
+		return Result{}, fmt.Errorf("open layout %s: %w", path, err)
+	}
+	idx, err := lp.ImageIndex()
+	if err != nil {
+		return Result{}, fmt.Errorf("read index %s: %w", path, err)
+	}
+	im, err := idx.IndexManifest()
+	if err != nil {
+		return Result{}, fmt.Errorf("index manifest %s: %w", path, err)
+	}
+	if len(im.Manifests) == 0 {
+		return Result{}, fmt.Errorf("empty OCI layout %s", path)
+	}
+	img, err := idx.Image(im.Manifests[0].Digest)
+	if err != nil {
+		return Result{}, fmt.Errorf("read image %s: %w", path, err)
+	}
+	digest, err := img.Digest()
+	if err != nil {
+		return Result{}, err
+	}
+	ref, err := push(img, opts.Repo, service, digest)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{
+		Service: service,
+		Digest:  digest.String(),
+		Ref:     ref,
+		Pushed:  true,
+	}, nil
 }
 
 // push uploads the image and returns its digest-pinned reference.

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -43,6 +44,12 @@ type SetupPlan struct {
 	// project, and it is reported rather than guessed at: the plan says
 	// the API comes first and the roles are worked out after it is on.
 	PermissionsUnknown bool
+	// AddFirebase records that google auth was declared and this project
+	// has not yet been attached to Firebase.
+	AddFirebase bool
+	// InitIdentityPlatform records that sign-in providers were declared
+	// and Identity Platform has not yet been initialized on this project.
+	InitIdentityPlatform bool
 	// Reasons maps each granted role to the permission that demanded it,
 	// so the plan can say why rather than only what.
 	Reasons map[string]string
@@ -52,7 +59,7 @@ type SetupPlan struct {
 // permissions is never empty: there is at least an API to turn on
 // before anything can be known.
 func (p SetupPlan) Empty() bool {
-	return len(p.EnableAPIs) == 0 && len(p.GrantRoles) == 0 && !p.PermissionsUnknown
+	return len(p.EnableAPIs) == 0 && len(p.GrantRoles) == 0 && !p.PermissionsUnknown && !p.AddFirebase && !p.InitIdentityPlatform
 }
 
 // PlanSetup reads the project and works out the difference between what
@@ -83,6 +90,17 @@ func (c *Client) PlanSetup(ctx context.Context, needs Needs, principal string, s
 			continue
 		}
 		plan.EnableAPIs = append(plan.EnableAPIs, api)
+	}
+
+	if slices.Contains(needs.AuthProviders, "google") {
+		if slices.Contains(plan.EnableAPIs, firebaseHost) || !c.firebaseAttached(ctx) {
+			plan.AddFirebase = true
+		}
+	}
+	if len(needs.AuthProviders) > 0 {
+		if slices.Contains(plan.EnableAPIs, identityHost) || !c.identityPlatformInitialized(ctx) {
+			plan.InitIdentityPlatform = true
+		}
 	}
 
 	// Every IAM read goes through cloudresourcemanager, and a brand new
@@ -200,6 +218,92 @@ func (c *Client) ApplySetup(ctx context.Context, plan SetupPlan, say func(format
 			return err
 		}
 		say("granted  %d role(s) to %s", len(plan.GrantRoles), plan.Principal)
+	}
+	if (plan.AddFirebase || plan.InitIdentityPlatform) && len(plan.EnableAPIs) > 0 {
+		c.WaitForAPIs(ctx, plan.EnableAPIs, 90*time.Second)
+	}
+	if plan.AddFirebase {
+		if err := c.addFirebase(ctx); err != nil {
+			return err
+		}
+		say("added    Firebase to %s", c.Project)
+	}
+	if plan.InitIdentityPlatform {
+		if err := c.initIdentityPlatform(ctx); err != nil {
+			return err
+		}
+		say("enabled  Identity Platform on %s", c.Project)
+	}
+	return nil
+}
+
+func (c *Client) firebaseAttached(ctx context.Context) bool {
+	return c.doIdentity(ctx, http.MethodGet, c.url(firebaseHost, "/v1beta1/projects/%s", c.Project), nil, nil) == nil
+}
+
+func (c *Client) identityPlatformInitialized(ctx context.Context) bool {
+	return c.doIdentity(ctx, http.MethodGet, c.url(identityHost, "/admin/v2/projects/%s/config", c.Project), nil, nil) == nil
+}
+
+func (c *Client) addFirebase(ctx context.Context) error {
+	var op struct {
+		Name  string `json:"name"`
+		Done  bool   `json:"done"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	url := c.url(firebaseHost, "/v1beta1/projects/%s:addFirebase", c.Project)
+	var postErr error
+	for attempt := range 6 {
+		postErr = c.doIdentity(ctx, http.MethodPost, url, map[string]any{}, &op)
+		if postErr == nil {
+			break
+		}
+		ae, ok := asAPIError(postErr)
+		if ok && ae.Status == http.StatusConflict {
+			return nil
+		}
+		// serviceusage:batchEnable can report ENABLED slightly before Firebase's edge drops SERVICE_DISABLED.
+		if ok && ae.Reason == "SERVICE_DISABLED" && attempt < 5 {
+			time.Sleep(firebasePollInterval * 2)
+			continue
+		}
+		return Classify(postErr, c.Project, "add Firebase to project", "roles/firebase.admin")
+	}
+	if postErr != nil {
+		return Classify(postErr, c.Project, "add Firebase to project", "roles/firebase.admin")
+	}
+	if op.Error != nil && op.Error.Message != "" {
+		return fmt.Errorf("adding Firebase to %s: %s", c.Project, op.Error.Message)
+	}
+	if !op.Done && op.Name != "" {
+		for range 30 {
+			time.Sleep(firebasePollInterval)
+			var cur struct {
+				Done  bool `json:"done"`
+				Error *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := c.doIdentity(ctx, http.MethodGet, c.url(firebaseHost, "/v1beta1/%s", op.Name), nil, &cur); err == nil && cur.Done {
+				if cur.Error != nil && cur.Error.Message != "" {
+					return fmt.Errorf("adding Firebase to %s: %s", c.Project, cur.Error.Message)
+				}
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Client) initIdentityPlatform(ctx context.Context) error {
+	url := c.url(identityHost, "/v2/projects/%s/identityPlatform:initializeAuth", c.Project)
+	if err := c.doIdentity(ctx, http.MethodPost, url, map[string]any{}, nil); err != nil {
+		if ae, ok := asAPIError(err); ok && (ae.Status == http.StatusConflict || strings.Contains(strings.ToLower(ae.Message), "already")) {
+			return nil
+		}
+		return fmt.Errorf("initializing Identity Platform on %s: %w", c.Project, err)
 	}
 	return nil
 }

@@ -140,6 +140,9 @@ func Requirements(needs Needs) ([]string, []Perm) {
 	}
 	if len(needs.AuthProviders) > 0 {
 		apis = append(apis, identityHost)
+		if slices.Contains(needs.AuthProviders, "google") {
+			apis = append(apis, firebaseHost)
+		}
 	}
 	if needs.VertexAI {
 		apis = append(apis, aiplatformHost)
@@ -227,12 +230,18 @@ func (c *Client) Preflight(ctx context.Context, needs Needs) ([]string, error) {
 		// listing itself fails we do NOT gate on it: the authoritative
 		// check is at create time, and that error names the same fix.
 		if verified, err := c.verifiedDomains(ctx); err == nil {
+			seenUnverified := map[string]bool{}
 			for _, d := range needs.Domains {
 				if verifiedFor(verified, d) {
 					continue
 				}
+				base := verifiableBase(d)
+				if seenUnverified[base] {
+					continue
+				}
+				seenUnverified[base] = true
 				gaps = append(gaps, fmt.Sprintf("%s is not verified for %s — prove you own it once: gcloud domains verify %s (this opens Search Console), then re-run tako deploy",
-					d, c.Project, verifiableBase(d)))
+					base, c.Project, base))
 			}
 		}
 	}

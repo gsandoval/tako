@@ -53,7 +53,6 @@ var implicitHosts = []string{
 	serviceuseHost, // probes & enables every other API
 	billingHost,    // probed during `tako setup` to warn if billing is disabled
 	loggingHost,    // enabled by default on GCP projects; used by `tako logs`
-	firebaseHost,   // best-effort OAuth redirect registration in ensureFirebaseGoogleRedirectURIs
 }
 
 // Client is one authenticated deploy target.
@@ -187,6 +186,7 @@ var mutatingVerbs = []string{
 	":commit",
 	":setIamPolicy",
 	":initializeAuth",
+	":addFirebase",
 	":publish",     // a retried publish is a duplicate message
 	":pull",        // leases messages and moves ack deadlines
 	":acknowledge", // effectively idempotent, but not worth the reasoning

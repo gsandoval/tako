@@ -202,6 +202,7 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 	// Collect service handlers
 	serviceHandlerMap := make(map[string][]string) // service name -> handler var names
 	var workerHandlers []Handler
+	var pendingAlerts []pendingCfireAlert
 
 	for _, p := range filePaths {
 		f := outline.Files[p]
@@ -240,12 +241,13 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 					for _, fld := range entityType.Fields {
 						tag := reflect.StructTag(fld.Tag)
 						etag := tag.Get("entity")
+						wireName := cfireJSONFieldName(fld)
 						if etag == "id" {
 							idFields = append(idFields, fld)
 						} else if etag == "index" {
-							indexes = append(indexes, fld.Name)
+							indexes = append(indexes, wireName)
 						} else if etag == "ttl" {
-							ttlField = fld.Name
+							ttlField = wireName
 						}
 					}
 
@@ -379,12 +381,28 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 				})
 
 			case "alert":
+				resIdx := len(graph.Resources)
 				graph.Resources = append(graph.Resources, Resource{
 					Kind:    "alert",
 					Name:    gv.Name,
 					Var:     pkgName + "." + gv.Name,
 					Package: pkgName,
 					Pos:     pos,
+				})
+				var expr string
+				var chArgs []string
+				if len(gv.Args) > 0 {
+					expr = gv.Args[0]
+				}
+				if len(gv.Args) > 1 {
+					chArgs = append(chArgs, gv.Args[1:]...)
+				}
+				pendingAlerts = append(pendingAlerts, pendingCfireAlert{
+					resIdx:      resIdx,
+					pkgName:     pkgName,
+					pos:         pos,
+					expr:        expr,
+					channelArgs: chArgs,
 				})
 
 			case "webhook":
@@ -761,6 +779,8 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 		}
 	}
 
+	resolveCfireAlerts(graph, pendingAlerts, &errs)
+
 	checkReadOnlyDisks(graph, nil, &errs)
 	if len(errs) > 0 {
 		return nil, errs
@@ -797,6 +817,9 @@ func analyzeCfire(cfg Config) (*TypedGraph, error) {
 			Singleton: wh.Kind == "singleton",
 		})
 	}
+
+	// Derive Datastore composite indexes from .cf query chains before emitting resource edges.
+	extractCfireQueryComposites(filePaths, cfg.Dir, graph)
 
 	// Emit per-handler resource edges by walking each handler's transitive
 	// same-package call graph over stripped .cf function bodies.
